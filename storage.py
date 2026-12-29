@@ -8,7 +8,7 @@ from uuid import uuid4
 from samples import SAMPLES
 
 PERSONAL_LIFETIME = 12 * 60 * 60
-DOCUMENT_VISIBLE = """(d.shared = 1 OR d.owner_id = ?)
+DOCUMENT_VISIBLE = """(d.shared = 1 OR (d.owner_id = ? AND ?))
                       AND (d.expires_at IS NULL OR d.expires_at > unixepoch())"""
 DOCUMENT_FIELDS = """d.id, d.title, d.author, d.kind, d.source, d.cover, d.section_count,
                      d.added_at, d.shared, d.expires_at, p.read_at, p.position,
@@ -94,9 +94,22 @@ def initialize(path):
                 PRIMARY KEY (user_id, document_id)
             );
             CREATE INDEX IF NOT EXISTS reading_document ON reading_state(document_id);
+            CREATE TABLE IF NOT EXISTS book_requests (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, author TEXT NOT NULL, note TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'published', 'declined')),
+                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                document_id TEXT REFERENCES documents(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS book_requests_user ON book_requests(user_id, created_at);
+            CREATE INDEX IF NOT EXISTS book_requests_document ON book_requests(document_id);
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY);
         """)
         db.execute("BEGIN IMMEDIATE")
+        user_columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+        if "moderator" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN moderator INTEGER NOT NULL DEFAULT 0 CHECK (moderator IN (0, 1))")
         doc_columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
         if "owner_id" not in doc_columns:
             db.execute("ALTER TABLE documents ADD COLUMN owner_id INTEGER REFERENCES users(id)")
@@ -133,11 +146,16 @@ def purge_expired(db):
     db.execute("DELETE FROM login_limits WHERE expires_at <= unixepoch()")
 
 
-def read_documents(db, user_id, identifier=None, include_sections=False):
+def document_access(account):
+    return account["id"], account["role"] == "owner"
+
+
+def read_documents(db, account, identifier=None, include_sections=False):
     fields = DOCUMENT_FIELDS + (", d.sections" if include_sections else "")
     query = f"""SELECT {fields} FROM documents d
                 LEFT JOIN reading_state p ON p.document_id = d.id AND p.user_id = ?
                 WHERE {DOCUMENT_VISIBLE}"""
+    params = (account["id"], *document_access(account))
     if identifier is not None:
-        return db.execute(query + " AND d.id = ?", (user_id, user_id, identifier)).fetchone()
-    return db.execute(query + " ORDER BY d.added_at DESC, d.rowid ASC", (user_id, user_id)).fetchall()
+        return db.execute(query + " AND d.id = ?", (*params, identifier)).fetchone()
+    return db.execute(query + " ORDER BY d.added_at DESC, d.rowid ASC", params).fetchall()

@@ -10,6 +10,7 @@ from time import monotonic, time
 from flask import abort, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from request_inputs import MAX_SQLITE_ID, json_body
 from storage import connect, migrate_owner_library, purge_expired
 
 SESSION_LIFETIME = 7 * 24 * 60 * 60
@@ -52,7 +53,8 @@ def clean_username(value):
 
 
 def account_record(row):
-    return {key: row[key] for key in ("id", "username", "role")}
+    role = "moderator" if row["role"] == "reader" and row["moderator"] else row["role"]
+    return {"id": row["id"], "username": row["username"], "role": role}
 
 
 def secret_hash(value):
@@ -83,10 +85,19 @@ def reserve_login(db, username):
 
 def require_owner():
     if g.account["role"] != "owner":
-        abort(403, "Only the owner can manage the shared library and reader accounts.")
+        abort(403, "This action requires owner access.")
 
 
-def register_auth(app, path, json_body, *, secure=False):
+def can_moderate(account):
+    return account["role"] == "owner" or bool(account["moderator"])
+
+
+def require_moderator():
+    if not can_moderate(g.account):
+        abort(403, "This action requires moderator access.")
+
+
+def register_auth(app, path, *, secure=False):
     cookie_name = "__Host-folio_session" if secure else "folio_session"
     sweep_lock = Lock()
     next_sweep = 0
@@ -119,7 +130,7 @@ def register_auth(app, path, json_body, *, secure=False):
         if g.session_key:
             with connect(path) as db:
                 g.account = db.execute(
-                    """SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+                    """SELECT u.id, u.username, u.role, u.moderator FROM sessions s JOIN users u ON u.id = s.user_id
                        WHERE s.token_hash = ? AND s.expires_at > unixepoch() AND u.active = 1""",
                     (g.session_key,),
                 ).fetchone()
@@ -149,7 +160,7 @@ def register_auth(app, path, json_body, *, secure=False):
             abort(401, "The username or password is incorrect.")
         with connect(path) as db:
             reserve_login(db, username)
-            row = db.execute("SELECT id, username, role, active, password_hash FROM users WHERE username = ?",
+            row = db.execute("SELECT id, username, role, moderator, active, password_hash FROM users WHERE username = ?",
                              (username,)).fetchone()
         password_hash = row["password_hash"] if row else DUMMY_PASSWORD_HASH
         if not check_password_hash(password_hash, password) or row is None or not row["active"]:
@@ -204,7 +215,7 @@ def register_auth(app, path, json_body, *, secure=False):
         require_owner()
         with connect(path) as db:
             readers = db.execute(
-                "SELECT id, username, active, last_login FROM users WHERE role = 'reader' ORDER BY username"
+                "SELECT id, username, active, moderator, last_login FROM users WHERE role = 'reader' ORDER BY username"
             ).fetchall()
             shared, temporary = db.execute(
                 """SELECT count(*) FILTER (WHERE shared = 1),
@@ -235,17 +246,23 @@ def register_auth(app, path, json_body, *, secure=False):
     @app.patch("/api/owner/users/<int:user_id>")
     def update_reader(user_id):
         require_owner()
+        if not 1 <= user_id <= MAX_SQLITE_ID:
+            abort(404, "That reader account could not be found.")
         value = json_body()
-        active, password = value.get("active"), value.get("password")
-        if type(active) is bool and "password" not in value:
-            field, new_value = "active", active
-        elif "active" not in value and valid_password(password):
-            field, new_value = "password_hash", generate_password_hash(password)
+        if set(value) == {"active"} and type(value["active"]) is bool:
+            statement = "UPDATE users SET active = ? WHERE id = ? AND role = 'reader'"
+            new_value, revoke_sessions = value["active"], True
+        elif set(value) == {"moderator"} and type(value["moderator"]) is bool:
+            statement = "UPDATE users SET moderator = ? WHERE id = ? AND role = 'reader'"
+            new_value, revoke_sessions = value["moderator"], False
+        elif set(value) == {"password"} and valid_password(value["password"]):
+            statement = "UPDATE users SET password_hash = ? WHERE id = ? AND role = 'reader'"
+            new_value, revoke_sessions = generate_password_hash(value["password"]), True
         else:
             abort(400, f"Choose account access or enter a password with {MIN_PASSWORD_LENGTH} to 128 characters.")
         with connect(path) as db:
-            if not db.execute(f"UPDATE users SET {field} = ? WHERE id = ? AND role = 'reader'",
-                              (new_value, user_id)).rowcount:
+            if not db.execute(statement, (new_value, user_id)).rowcount:
                 abort(404, "That reader account could not be found.")
-            db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            if revoke_sessions:
+                db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         return "", 204

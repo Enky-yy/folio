@@ -93,9 +93,10 @@ export function openReader(root, data, markId, backView) {
   let theme = ['light', 'sepia', 'dark'].includes(initial.theme) ? initial.theme : 'light';
   const label = isPdf ? 'Page' : 'Section';
   const base = '/documents/' + encodeURIComponent(doc.id);
+  const backLabel = backView === 'requests' ? 'Book requests' : 'Library';
   root.innerHTML = '<div class="reader-shell">'
-    + '<header class="reader-header"><a class="reader-back" href="#' + backView + '" aria-label="Back to library" title="Back to library">'
-    + icon('back', 21) + '<span>Library</span></a><div class="reader-identity"><strong>' + safe(doc.title)
+    + '<header class="reader-header"><a class="reader-back" href="#' + backView + '" aria-label="Back to ' + backLabel + '">'
+    + icon('back', 21) + '<span>' + backLabel + '</span></a><div class="reader-identity"><strong>' + safe(doc.title)
     + '</strong>' + (doc.author ? '<span>' + safe(doc.author) + '</span>' : '') + '</div>'
     + '<div class="reader-tools">' + iconButton('list', 'Contents', 'data-panel="contents" aria-expanded="false"')
     + '<button class="icon-button type-button" type="button" aria-label="Reading settings" title="Reading settings"'
@@ -239,12 +240,22 @@ export function openReader(root, data, markId, backView) {
       + '<button type="button" data-mode="original" aria-pressed="' + usingOriginal + '">Original</button>'
       + '<button type="button" data-mode="text" aria-pressed="' + !usingOriginal + '">Text view</button></div>' : '';
     if (usingOriginal) {
-      page.innerHTML = views + '<img class="pdf-page" alt="PDF page ' + (index + 1) + '" src="/api' + base
-        + '/page/' + index + '"><p class="pdf-error" hidden>Could not load this page. Try Text view.</p>';
-      page.querySelector('img').addEventListener('error', event => {
-        event.target.hidden = true;
-        page.querySelector('.pdf-error').hidden = false;
-      });
+      page.innerHTML = views + '<div class="skeleton skeleton-pdf" role="status">'
+        + '<span class="loading-label">Loading PDF page…</span></div>'
+        + '<img class="pdf-page" alt="PDF page ' + (index + 1) + '" hidden>'
+        + '<p class="pdf-error" hidden>Could not load this page. Try Text view.</p>';
+      const image = page.querySelector('img');
+      const skeleton = page.querySelector('.skeleton-pdf');
+      const error = page.querySelector('.pdf-error');
+      image.addEventListener('load', () => {
+        skeleton.hidden = true;
+        image.hidden = false;
+      }, { once: true });
+      image.addEventListener('error', () => {
+        skeleton.hidden = true;
+        error.hidden = false;
+      }, { once: true });
+      image.src = '/api' + base + '/page/' + index;
     } else {
       const highlights = marks.filter(mark => mark.kind === 'highlight' && mark.start.section === index);
       const tags = { p: 'p', h: 'h2', quote: 'blockquote', code: 'pre', li: 'p' };

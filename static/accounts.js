@@ -5,7 +5,7 @@ export function loginLayout(setupRequired) {
   return '<main class="signin"><section class="signin-card" aria-labelledby="signin-title">'
     + '<div class="brand"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</div>'
     + '<h1 id="signin-title">Sign in to Folio</h1>'
-    + '<p>Open your shared and personal library.</p>'
+    + '<p>Open your Folio library.</p>'
     + (setupRequired ? setup : '<form id="signin-form" class="account-fields">'
       + '<label class="form-field">Username<input name="username" required autocomplete="username" maxlength="32" autocapitalize="none"></label>'
       + '<label class="form-field">Password<input name="password" type="password" required autocomplete="current-password" maxlength="128"></label>'
@@ -28,10 +28,13 @@ export function localDate(seconds) {
 
 export function ownerContent(overview) {
   const list = overview.readers.map(reader => '<article class="reader-account"><div class="reader-account-info"><strong>'
-    + safe(reader.username) + '</strong><span>' + (reader.active ? 'Active' : 'Disabled')
+    + safe(reader.username) + '</strong><span>' + (reader.moderator ? 'Moderator' : 'Reader')
+    + ' · ' + (reader.active ? 'Active' : 'Disabled')
     + ' · ' + (reader.last_login ? 'Last signed in ' + localDate(reader.last_login) : 'No sign-ins yet') + '</span></div>'
-    + '<button type="button" class="secondary" data-reader-access="' + reader.id + '" data-active="'
+    + '<div class="reader-account-actions"><button type="button" class="secondary" data-reader-access="' + reader.id + '" data-active="'
     + !reader.active + '">' + (reader.active ? 'Disable' : 'Enable') + '</button>'
+    + '<button type="button" class="secondary" data-reader-access="' + reader.id + '" data-moderator="'
+    + !reader.moderator + '">' + (reader.moderator ? 'Remove moderator' : 'Make moderator') + '</button></div>'
     + '<details class="reset-reader"><summary>Reset password</summary>'
     + '<form class="account-fields" data-reset-reader="' + reader.id + '"><label class="form-field">New password'
     + '<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>'
@@ -47,7 +50,7 @@ export function ownerContent(overview) {
     + '<p class="form-hint">Use at least 12 characters. Share the credentials privately with this reader.</p>'
     + '<p class="form-error" role="alert" hidden></p><button type="submit" class="primary">'
     + icon('plus', 17) + ' Create account</button></form></section>'
-    + '<section class="account-panel"><h2>Readers</h2>'
+    + '<section class="account-panel"><h2>Reader accounts</h2>'
     + (list ? '<div class="reader-accounts">' + list + '</div>' : '<p>No reader accounts yet.</p>')
     + '</section></div>';
 }

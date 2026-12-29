@@ -26,7 +26,6 @@ svg { display: block; flex-shrink: 0; }
 [hidden] { display: none !important; }
 :focus-visible { outline: 2px solid var(--purple); outline-offset: 3px; }
 button:disabled { opacity: .54; cursor: default; }
-.initial-loading { padding: 36px; color: var(--muted); }
 .primary, .secondary, .danger {
   display: inline-flex; justify-content: center; align-items: center; gap: 8px;
   min-height: 42px; padding: 0 15px; border: 1px solid transparent; border-radius: 9px;
@@ -421,4 +420,58 @@ dialog::backdrop { background: #261f3a79; }
   .account-menu summary { width: 37px; height: 37px; }
   .owner-columns { grid-template-columns: minmax(0, 1fr); }
   .account-fields input { font-size: 16px; }
+}
+
+.request-layout { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 1.45fr); gap: 18px; align-items: start; }
+.request-layout.request-queue { grid-template-columns: minmax(0, 1fr); }
+.request-list-heading, .request-card-heading, .request-actions { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.request-list-heading { min-height: 37px; margin-bottom: 10px; }
+.request-list-heading h2 { font-size: 20px; letter-spacing: -.02em; }
+.request-list { display: grid; gap: 10px; }
+.request-card { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
+.request-card h3 { min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
+.request-card-heading { align-items: baseline; }
+.request-status { flex: 0 0 auto; padding: 3px 7px; border-radius: 5px; background: var(--pale); color: var(--purple-dark); font-size: 11px; font-weight: 650; }
+.request-published { background: #e2f2e9; color: #265944; }
+.request-declined { background: var(--canvas); color: var(--muted); }
+.request-meta, .request-note { margin-top: 6px; overflow-wrap: anywhere; line-height: 1.45; }
+.request-meta { color: var(--muted); font-size: 12px; }
+.request-note { white-space: pre-wrap; font-size: 13px; }
+.request-actions { justify-content: flex-start; flex-wrap: wrap; }
+.request-actions:not(:empty) { margin-top: 12px; }
+.field-optional { display: inline; color: var(--muted); font-weight: 400; }
+.form-field:has(.field-optional) { display: block; }
+.form-field:has(.field-optional) :is(input, textarea) { display: block; margin-top: 7px; }
+.form-field textarea, #request-filter {
+  width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 8px;
+  padding: 9px; background: var(--paper); color: var(--ink); font: inherit;
+}
+.form-field textarea { resize: vertical; font-weight: 400; line-height: 1.5; }
+#request-filter { width: auto; max-width: 52%; font-size: 13px; }
+.reader-account-actions { display: flex; align-items: flex-start; justify-content: flex-end; flex-wrap: wrap; gap: 5px; }
+.reader-account-actions button { min-height: 35px; }
+
+.loading-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skeleton { background: var(--pale); animation: skeleton-pulse 1.5s ease-in-out infinite alternate; }
+@keyframes skeleton-pulse { to { opacity: .46; } }
+.ske-line { height: 12px; border-radius: 5px; width: 95%; }
+.ske-short { width: 32%; }
+.ske-mid { width: 58%; }
+.ske-title { width: 70%; height: 25px; margin-bottom: 10px; }
+.skeleton-documents, .skeleton-rows { margin-top: 14px; }
+.skeleton-card, .skeleton-row, .reader-skeleton-page { overflow: hidden; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; }
+.skeleton-cover { height: clamp(135px, 14vw, 190px); }
+.skeleton-card-copy, .skeleton-row { display: grid; gap: 10px; padding: 13px; }
+.skeleton-rows { display: grid; gap: 10px; }
+.reader-skeleton-header { display: flex; gap: 7vw; align-items: center; min-height: 61px; padding: 0 6vw; background: var(--paper); border-bottom: 1px solid var(--line); }
+.reader-skeleton-header .ske-short { width: 16%; }
+.reader-skeleton-page { width: min(890px, calc(100% - 30px)); display: grid; gap: 15px; margin: 20px auto; padding: clamp(24px, 7vw, 82px); }
+.skeleton-pdf { min-height: 220px; width: 100%; aspect-ratio: 8 / 11; border-radius: 4px; background: var(--reader-line); }
+@media (max-width: 700px) {
+  .request-layout { grid-template-columns: minmax(0, 1fr); }
+  .form-field textarea { font-size: 16px; }
+  .reader-account-actions { max-width: 132px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
 }

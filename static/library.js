@@ -4,6 +4,7 @@ import { localDate } from './accounts.js';
 export const nav = {
   library: ['Library', 'library'],
   shared: ['Shared', 'book'],
+  requests: ['Request a book', 'plus'],
   personal: ['Personal', 'file'],
   reading: ['In progress', 'clock'],
   bookmarks: ['Bookmarks', 'bookmark'],
@@ -11,6 +12,8 @@ export const nav = {
 };
 
 export function libraryLayout(view, library, user) {
+  const isOwner = user.role === 'owner';
+  const moderator = isOwner || user.role === 'moderator';
   const counts = {
     library: library.documents.length,
     shared: library.documents.filter(doc => doc.shared).length,
@@ -20,7 +23,7 @@ export function libraryLayout(view, library, user) {
     highlights: library.marks.filter(mark => mark.kind === 'highlight').length,
   };
   const titles = { library: 'My library', shared: 'Shared library', personal: 'Personal documents',
-    owner: 'Owner dashboard', account: 'My account' };
+    owner: 'Owner dashboard', account: 'My account', requests: moderator ? 'Book requests' : 'Request a book' };
   const title = titles[view] || nav[view][0];
   const descriptions = {
     library: 'Pick up where you left off or find something new to read.',
@@ -31,23 +34,28 @@ export function libraryLayout(view, library, user) {
     personal: 'Your private documents. New imports expire after 12 hours.',
     owner: 'Manage reader access and publish documents to the shared library.',
     account: 'Manage your sign-in.',
+    requests: moderator ? 'Review reader requests and publish books to the shared library.'
+      : 'Ask the moderators to add a book to the shared library.',
   };
-  const isOwner = user.role === 'owner';
   const sharedScope = view === 'shared' || view === 'owner';
-  const canAdd = view !== 'account' && (!sharedScope || isOwner);
-  const canSearch = Object.hasOwn(nav, view);
+  const canSearch = Object.hasOwn(nav, view) && view !== 'requests';
+  const canAdd = sharedScope ? moderator : canSearch && isOwner;
   return '<div class="library-layout"><aside class="sidebar" aria-label="Library navigation">'
     + '<a class="brand" href="#library"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</a>'
-    + '<nav class="side-nav" aria-label="Library">' + Object.entries(nav).map(([name, [label, symbol]]) =>
+    + '<nav class="side-nav" aria-label="Library">' + Object.entries(nav).filter(([name]) => isOwner || name !== 'personal')
+      .map(([name, [label, symbol]]) =>
       '<a href="#' + name + '"' + (name === view ? ' aria-current="page"' : '') + '>' + icon(symbol, 19)
-        + '<span>' + label + '</span><span class="nav-count">' + counts[name] + '</span></a>').join('') + '</nav>'
+        + '<span>' + (name === 'requests' && moderator ? 'Book requests' : label) + '</span>'
+        + (counts[name] === undefined ? '' : '<span class="nav-count">' + counts[name] + '</span>') + '</a>').join('') + '</nav>'
     + '<div class="shelf-note"><span class="shelf-icon">' + icon('book', 17) + '</span>'
-    + '<div><strong>' + safe(user.username) + '</strong><span>' + (isOwner ? 'Owner' : 'Reader') + '</span></div></div></aside>'
+    + '<div><strong>' + safe(user.username) + '</strong><span>'
+    + (isOwner ? 'Owner' : moderator ? 'Moderator' : 'Reader') + '</span></div></div></aside>'
     + '<div class="workspace"><header class="topbar"><span class="breadcrumb">Your bookshelf</span>'
     + '<label class="search"' + (canSearch ? '' : ' hidden') + '>' + icon('search', 17) + '<input type="search" placeholder="Search library…"'
     + ' aria-label="Search library" id="library-search"><kbd>/</kbd></label>'
     + (canAdd ? '<button type="button" class="primary top-add" data-import="' + (sharedScope ? 'shared' : 'personal') + '">'
       + icon('plus', 19) + ' <span>' + (sharedScope ? 'Publish document' : 'Add document') + '</span></button>' : '')
+    + (user.role === 'reader' && canSearch ? '<a class="primary top-add" href="#requests">Request a book</a>' : '')
     + '<details class="account-menu"><summary aria-label="Account menu" title="' + safe(user.username) + '">'
     + safe(user.username[0].toUpperCase()) + '</summary><div class="account-links"><a href="#account">My account</a>'
     + (isOwner ? '<a href="#owner">Owner dashboard</a>' : '')
@@ -123,9 +131,13 @@ export function libraryContent(view, library, query = '') {
   if (!listing.length) {
     if (filter) return emptyState('search', 'No matches', 'Try another search.');
     if (view === 'reading') return emptyState('clock', 'Nothing in progress', 'Open a document in your library to start reading.');
-    if (view === 'shared') return emptyState('book', 'No shared documents yet', 'Documents appear here when the owner publishes them.');
-    return emptyState('library', 'Your library is empty', 'Add a file or a public link to get started.',
-      '<button type="button" class="primary" data-import>' + icon('plus', 18) + ' Add document</button>');
+    if (view === 'shared') return emptyState('book', 'No shared documents yet', 'Published books and documents appear here.',
+      library.user.role === 'reader' ? '<a class="primary" href="#requests">Request a book</a>' : '');
+    return library.user.role === 'owner'
+      ? emptyState('library', 'Your library is empty', 'Add a file or a public link to get started.',
+        '<button type="button" class="primary" data-import="personal">' + icon('plus', 18) + ' Add document</button>')
+      : emptyState('library', 'Your library is empty', 'Find a book you’d like the moderators to add.',
+        '<a class="primary" href="#requests">Request a book</a>');
   }
   const hero = !filter && view === 'library' && reading[0] ? featured(reading[0]) : '';
   const name = filter ? 'Search results' : { library: 'All documents', shared: 'Shared documents',

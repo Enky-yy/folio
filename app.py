@@ -14,7 +14,19 @@ from uuid import uuid4
 from flask import Flask, abort, g, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 
-from auth import account_record, owner_account, register_auth, require_owner
+from auth import (
+    account_record,
+    can_moderate,
+    owner_account,
+    register_auth,
+    require_moderator,
+    require_owner,
+)
+from book_requests import (
+    pending_request,
+    publish_request,
+    register_book_requests,
+)
 from documents import (
     MAX_BYTES,
     DownloadHTTPError,
@@ -31,9 +43,11 @@ from github import (
     is_github_download,
     repository_files,
 )
+from request_inputs import MAX_SQLITE_ID, json_body, query_args
 from storage import (
     DOCUMENT_VISIBLE,
     connect,
+    document_access,
     initialize,
     read_documents,
     write_document,
@@ -63,17 +77,10 @@ def mark_record(row):
 
 
 def document_row(db, identifier, include_sections=False):
-    row = read_documents(db, g.account["id"], identifier, include_sections)
+    row = read_documents(db, g.account, identifier, include_sections)
     if row is None:
         abort(404, "This document is unavailable or has expired.")
     return row
-
-
-def json_body():
-    value = request.get_json()
-    if not isinstance(value, dict):
-        abort(400, "Send a valid JSON object.")
-    return value
 
 
 def anchor(value, sections):
@@ -136,7 +143,8 @@ def create_app(database=None, allowed_hosts=()):
         TRUSTED_HOSTS=list(trusted_hosts().union(allowed_hosts, extra_hosts)),
     )
 
-    register_auth(app, path, json_body, secure=bool(render_host))
+    register_auth(app, path, secure=bool(render_host))
+    register_book_requests(app, path)
 
     @app.after_request
     def response_headers(response):
@@ -177,25 +185,38 @@ def create_app(database=None, allowed_hosts=()):
     def library():
         user = g.account
         with connect(path) as db:
-            docs = read_documents(db, user["id"])
+            docs = read_documents(db, user)
             marks = db.execute(
                 f"""SELECT m.* FROM marks m JOIN documents d ON d.id = m.document_id
                     WHERE m.user_id = ? AND {DOCUMENT_VISIBLE}
                     ORDER BY m.created_at DESC, m.rowid DESC""",
-                (user["id"], user["id"]),
+                (user["id"], *document_access(user)),
             ).fetchall()
         return jsonify(documents=[document_record(row) for row in docs],
                        marks=[mark_record(row) for row in marks], user=account_record(user))
 
     @app.post("/api/import")
     def add_document():
-        scope = request.args.get("scope", "personal")
+        arguments = query_args("scope", "book_request")
+        scope = arguments.get("scope", "personal")
         if scope not in {"personal", "shared"}:
             abort(400, "Choose your personal library or the shared library.")
         shared = scope == "shared"
         user = g.account
         if shared:
+            require_moderator()
+        else:
             require_owner()
+        book_request_id = None
+        if "book_request" in arguments:
+            value = arguments["book_request"]
+            if not shared or len(value) > 19 or not value.isascii() or not value.isdecimal():
+                abort(400, "Choose a valid request to publish to the shared library.")
+            book_request_id = int(value)
+            if not 1 <= book_request_id <= MAX_SQLITE_ID:
+                abort(400, "Choose a valid request to publish to the shared library.")
+            with connect(path) as db:
+                pending_request(db, book_request_id)
         if request.is_json:
             url = json_body().get("url")
             if not isinstance(url, str) or not url.strip():
@@ -223,15 +244,23 @@ def create_app(database=None, allowed_hosts=()):
             document = import_document(upload.stream.read(MAX_BYTES + 1), upload.filename, upload.mimetype)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
+            if shared and user["role"] != "owner":
+                publisher = db.execute("SELECT role, moderator FROM users WHERE id = ? AND active = 1",
+                                       (user["id"],)).fetchone()
+                if publisher is None or not can_moderate(publisher):
+                    abort(403, "This action requires moderator access.")
+            existing = None
             if document["source"]:
                 existing = db.execute(
                     """SELECT id FROM documents WHERE source = ? AND shared = ?
                        AND (shared = 1 OR owner_id = ?) AND (expires_at IS NULL OR expires_at > unixepoch())""",
                     (document["source"], shared, user["id"]),
                 ).fetchone()
-                if existing:
-                    return jsonify(id=existing["id"], existing=True)
-            identifier = write_document(db, document, owner_id=user["id"], shared=shared)
+            identifier = existing["id"] if existing else write_document(db, document, owner_id=user["id"], shared=shared)
+            if book_request_id is not None:
+                publish_request(db, book_request_id, identifier)
+        if existing:
+            return jsonify(id=identifier, existing=True)
         return jsonify(id=identifier), 201
 
     @app.get("/api/documents/<identifier>")
@@ -246,11 +275,13 @@ def create_app(database=None, allowed_hosts=()):
 
     @app.get("/api/documents/<identifier>/page/<int:index>")
     def render_page(identifier, index):
+        if index > MAX_SQLITE_ID:
+            abort(404, "That PDF page is unavailable or has expired.")
         with connect(path) as db:
             row = db.execute(
                 f"""SELECT d.binary FROM documents d WHERE d.id = ? AND d.kind = 'pdf'
                     AND d.section_count > ? AND {DOCUMENT_VISIBLE}""",
-                (identifier, index, g.account["id"]),
+                (identifier, index, *document_access(g.account)),
             ).fetchone()
         if row is None or row["binary"] is None:
             abort(404, "That PDF page is unavailable or has expired.")
@@ -318,7 +349,11 @@ def create_app(database=None, allowed_hosts=()):
     @app.delete("/api/marks/<identifier>")
     def delete_mark(identifier):
         with connect(path) as db:
-            db.execute("DELETE FROM marks WHERE id = ? AND user_id = ?", (identifier, g.account["id"]))
+            db.execute(
+                f"""DELETE FROM marks WHERE id = ? AND user_id = ?
+                    AND document_id IN (SELECT d.id FROM documents d WHERE {DOCUMENT_VISIBLE})""",
+                (identifier, g.account["id"], *document_access(g.account)),
+            )
         return "", 204
 
     @app.delete("/api/documents/<identifier>")

@@ -23,16 +23,17 @@ Your laptop must be running the server while you read on your phone. Use a trust
 
 ## Readers and shared documents
 
-- As the owner, open the account menu and choose **Owner dashboard** to create reader accounts, reset passwords, enable or disable access, and see last sign-ins and document counts. Share each reader’s credentials privately. Readers can change their password under **My account**.
-- Use **Publish document** in **Shared** or the owner dashboard to add a permanent document for signed-in readers. Only the owner can publish or remove a shared document. Readers can save their own annotations without changing the shared document.
-- Use **Add document → Upload file** to select a private document from your device. Private imports are limited to 25 MiB and become unavailable after 12 hours, along with their reading state and annotations. The server removes expired records during its periodic request and health-probe cleanup.
-- Upgrading an existing library keeps previous uploads and reading state in the owner’s account. The bundled sample books appear in the shared library.
+- In **Owner dashboard**, create reader accounts, grant or remove moderator access, reset passwords, and enable or disable accounts. Readers can change their own password under **My account**.
+- Readers use **Request a book** to submit a title and track its status. The owner and moderators use **Book requests** to publish a book for a request or decline it. Publishing links the document to the request so the reader can open it directly.
+- The owner and moderators can add permanent documents to **Shared**. The owner can remove shared documents. Each reader has their own reading progress, bookmarks, and highlights.
+- The owner can use **Personal → Add document** to upload a private file. Personal files are limited to 25 MiB and new private imports expire after 12 hours, along with their reading state and annotations. Previously uploaded reader files are inaccessible after this update and expire on their original schedule.
+- The bundled sample books appear in the shared library.
 
 ## Import from GitHub
 
-Open **Add document → Web link** and paste a GitHub URL.
+Open **Publish document → Web link** in **Shared**, or **Add document → Web link** in the owner’s personal library, and paste a GitHub URL.
 
-The owner can publish GitHub files up to 100 MiB (104,857,600 bytes) to the shared library. Personal GitHub imports have the 25 MiB private document limit.
+The owner and moderators can publish GitHub files up to 100 MiB (104,857,600 bytes) to the shared library. The owner’s personal GitHub imports have the 25 MiB private document limit.
 
 - Paste a repository’s main URL, such as `https://github.com/owner/repository`, to choose a readable file from its default branch. The picker shows up to 300 matches. For a file outside that list, paste its file link directly.
 - Paste a file’s GitHub page or raw URL to import that file directly. Folio fetches the file contents and saves a copy in your library.

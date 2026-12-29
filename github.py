@@ -3,7 +3,7 @@
 import json
 import re
 from pathlib import PurePosixPath
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from documents import DOCUMENT_SUFFIXES, MIB, DownloadHTTPError, fetch_document
 from documents import ImportError as DocumentImportError
@@ -119,7 +119,8 @@ def github_file_after_error(url, token, error, *, max_bytes=GITHUB_MAX_BYTES):
         return None
     if not token:
         raise github_error(error, token) from error
-    contents = f"/repos/{owner}/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}"
+    query = urlencode({"ref": ref})
+    contents = f"/repos/{owner}/{repo}/contents/{quote(path)}?{query}"
     options = {**GITHUB_DOWNLOAD_OPTIONS, "max_bytes": max_bytes}
     data, mime, charset, _ = github_api(contents, token, accept=GITHUB_RAW_MEDIA_TYPE, **options)
     return data, mime, charset, url.partition("?")[0].partition("#")[0]

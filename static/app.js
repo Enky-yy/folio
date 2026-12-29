@@ -2,6 +2,8 @@ import { api, emptyState, icon, iconButton, readerLink, safe, toast } from './ui
 import { libraryContent, libraryLayout, nav } from './library.js';
 import { openReader } from './reader.js';
 import { accountContent, loginLayout, ownerContent } from './accounts.js';
+import { requestContent } from './book-requests.js';
+import { librarySkeleton, readerSkeleton } from './skeletons.js';
 
 const root = document.querySelector('#app');
 const importDialog = document.querySelector('#import-dialog');
@@ -13,12 +15,14 @@ let stopReader = null;
 let renderId = 0;
 let importing = false;
 let importScope = 'personal';
+let importRequest = null;
+let requestStatus = 'all';
 let lookup = '';
 let expiryTimer;
 
 function filterLibrary() {
   const content = document.querySelector('#library-content');
-  if (content) content.innerHTML = libraryContent(view, library, lookup);
+  if (content && !content.hasAttribute('aria-busy')) content.innerHTML = libraryContent(view, library, lookup);
 }
 
 async function route() {
@@ -29,9 +33,6 @@ async function route() {
   stopReader = null;
   if (stop) await stop();
   if (id !== renderId) return;
-  if (!document.querySelector('#library-content') || requested === 'read') {
-    root.innerHTML = '<div class="initial-loading" role="status">Opening ' + (requested === 'read' ? 'document' : 'library') + '…</div>';
-  }
   try {
     if (!account) {
       const session = await api('/session');
@@ -44,6 +45,7 @@ async function route() {
       account = session.user;
     }
     if (requested === 'read' && documentId) {
+      root.innerHTML = readerSkeleton();
       const detail = await api('/documents/' + encodeURIComponent(decodeURIComponent(documentId)));
       if (id !== renderId) return;
       document.title = detail.document.title + ' | Folio';
@@ -58,17 +60,29 @@ async function route() {
       return;
     }
     const wantsOwner = requested === 'owner' && account.role === 'owner';
-    const nextView = Object.hasOwn(nav, requested) || requested === 'account' || wantsOwner ? requested : 'library';
-    const [data, overview] = await Promise.all([api('/library'), wantsOwner ? api('/owner') : null]);
+    const allowedView = Object.hasOwn(nav, requested) && (requested !== 'personal' || account.role === 'owner');
+    const nextView = allowedView || requested === 'account' || wantsOwner ? requested : 'library';
+    root.innerHTML = libraryLayout(nextView, library, account);
+    const loading = document.querySelector('#library-content');
+    loading.setAttribute('aria-busy', 'true');
+    loading.innerHTML = librarySkeleton(nextView);
+    const requestPath = '/book-requests?' + new URLSearchParams({ status: requestStatus });
+    const [data, details] = await Promise.all([
+      api('/library'), wantsOwner ? api('/owner') : nextView === 'requests' ? api(requestPath) : null,
+    ]);
     if (id !== renderId) return;
     library = data;
+    account = data.user;
     if (view !== nextView || stop) lookup = '';
     view = nextView;
-    document.title = (nav[view]?.[0] || (wantsOwner ? 'Owner dashboard' : 'My account')) + ' | Folio';
+    const title = view === 'requests' && account.role !== 'reader' ? 'Book requests' : nav[view]?.[0];
+    document.title = (title || (wantsOwner ? 'Owner dashboard' : 'My account')) + ' | Folio';
     root.innerHTML = libraryLayout(view, library, account);
     document.querySelector('#library-search').value = lookup;
     if (wantsOwner || view === 'account') {
-      document.querySelector('#library-content').innerHTML = wantsOwner ? ownerContent(overview) : accountContent(account);
+      document.querySelector('#library-content').innerHTML = wantsOwner ? ownerContent(details) : accountContent(account);
+    } else if (view === 'requests') {
+      document.querySelector('#library-content').innerHTML = requestContent(details.requests, account, requestStatus);
     } else {
       filterLibrary();
     }
@@ -89,6 +103,7 @@ function clearAccount() {
   account = null;
   library = { documents: [], marks: [] };
   lookup = '';
+  requestStatus = 'all';
   view = 'library';
   if (importDialog.open) importDialog.close();
   if (confirmDialog.open) confirmDialog.close();
@@ -101,7 +116,8 @@ function drawImport(method = 'file', url = '') {
   const isUrl = method === 'url';
   const shared = importScope === 'shared';
   const label = shared ? 'Publish document' : 'Add document';
-  const detail = shared ? 'Readers can open published documents in the shared library.'
+  const detail = importRequest ? 'Publish a book for “' + safe(importRequest.title) + '”.'
+    : shared ? 'Readers can open published documents in the shared library.'
     : 'Your private copy expires after 12 hours. The file limit is 25 MiB.';
   importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">' + label + '</h2>'
     + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + detail + '</p>'
@@ -134,9 +150,12 @@ function drawRepository(result, url) {
   importDialog.querySelector('select, [data-import-url]')?.focus();
 }
 
-function showImport(scope) {
-  if (importDialog.open) return;
-  importScope = scope === 'shared' && account?.role === 'owner' ? 'shared' : 'personal';
+function showImport(scope, requestId, requestTitle) {
+  const shared = scope === 'shared';
+  const allowed = account?.role === 'owner' || (shared && account?.role === 'moderator');
+  if (importDialog.open || !allowed) return;
+  importScope = shared ? 'shared' : 'personal';
+  importRequest = shared && requestId ? { id: requestId, title: requestTitle } : null;
   drawImport();
   importDialog.showModal();
   importDialog.querySelector('input').focus();
@@ -167,13 +186,15 @@ importDialog.addEventListener('submit', async event => {
   controls.forEach(control => { control.disabled = true; });
   submit.textContent = importScope === 'shared' ? 'Publishing document…' : 'Adding document…';
   try {
-    const result = await api('/import?scope=' + importScope, { method: 'POST', body });
+    const query = new URLSearchParams({ scope: importScope });
+    if (importRequest) query.set('book_request', importRequest.id);
+    const result = await api('/import?' + query, { method: 'POST', body });
     if (Array.isArray(result.files)) {
       drawRepository(result, body.url);
       return;
     }
     importDialog.close();
-    toast(result.existing ? 'This document is already in the library.'
+    toast(importRequest ? 'Book request fulfilled.' : result.existing ? 'This document is already in the library.'
       : importScope === 'shared' ? 'Document published.' : 'Document added.');
     location.hash = readerLink(result.id);
   } catch (problem) {
@@ -221,7 +242,7 @@ document.addEventListener('click', async event => {
   });
   if (!button) return;
   const settings = button.dataset;
-  if ('import' in settings) showImport(settings.import);
+  if ('import' in settings) showImport(settings.import, settings.bookRequest, settings.requestTitle);
   if ('signOut' in settings) {
     button.disabled = true;
     try {
@@ -235,12 +256,27 @@ document.addEventListener('click', async event => {
   }
   if ('readerAccess' in settings) {
     button.disabled = true;
+    const isModeratorChange = 'moderator' in settings;
+    const enabled = (isModeratorChange ? settings.moderator : settings.active) === 'true';
     try {
       await api('/owner/users/' + encodeURIComponent(settings.readerAccess), {
-        method: 'PATCH', body: { active: settings.active === 'true' },
+        method: 'PATCH', body: isModeratorChange ? { moderator: enabled } : { active: enabled },
       });
       await route();
-      toast(settings.active === 'true' ? 'Reader enabled.' : 'Reader disabled.');
+      toast(isModeratorChange ? 'Moderator access updated.' : enabled ? 'Reader enabled.' : 'Reader disabled.');
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message);
+    }
+  }
+  if ('requestStatus' in settings) {
+    button.disabled = true;
+    try {
+      await api('/book-requests/' + encodeURIComponent(settings.requestId), {
+        method: 'PATCH', body: { status: settings.requestStatus },
+      });
+      await route();
+      toast(settings.requestStatus === 'pending' ? 'Book request reopened.' : 'Book request declined.');
     } catch (error) {
       button.disabled = false;
       toast(error.message);
@@ -271,7 +307,8 @@ document.addEventListener('click', async event => {
 
 document.addEventListener('submit', async event => {
   const form = event.target;
-  const endpoints = { 'signin-form': '/login', 'new-reader-form': '/owner/users', 'password-form': '/account/password' };
+  const endpoints = { 'signin-form': '/login', 'new-reader-form': '/owner/users', 'password-form': '/account/password',
+    'book-request-form': '/book-requests' };
   const reset = form.dataset.resetReader;
   const path = reset ? '/owner/users/' + encodeURIComponent(reset) : endpoints[form.id];
   if (!path) return;
@@ -290,6 +327,10 @@ document.addEventListener('submit', async event => {
     } else if (path === '/account/password') {
       clearAccount();
       toast('Password updated. Sign in with your new password.');
+    } else if (path === '/book-requests') {
+      requestStatus = 'all';
+      await route();
+      toast('Book request sent.');
     } else {
       await route();
       toast(reset ? 'Reader password reset.' : 'Reader account created.');
@@ -303,9 +344,15 @@ document.addEventListener('submit', async event => {
 });
 
 document.addEventListener('input', event => {
-  if (event.target.id !== 'library-search') return;
+  if (event.target.id !== 'library-search' || event.target.closest('[hidden]')) return;
   lookup = event.target.value;
   filterLibrary();
+});
+
+document.addEventListener('change', event => {
+  if (event.target.id !== 'request-filter') return;
+  requestStatus = event.target.value;
+  void route();
 });
 
 document.addEventListener('keydown', event => {
