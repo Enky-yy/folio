@@ -24,6 +24,8 @@ Folio is a single-user server. Your laptop must be running the server while you 
 
 Open **Add document → Web link** and paste a GitHub URL.
 
+Folio accepts GitHub files up to 100 MiB (104,857,600 bytes).
+
 - Paste a repository’s main URL, such as `https://github.com/owner/repository`, to choose a readable file from its default branch. The picker shows up to 300 matches. For a file outside that list, paste its file link directly.
 - Paste a file’s GitHub page or raw URL to import that file directly. Folio fetches the file contents and saves a copy in your library.
 

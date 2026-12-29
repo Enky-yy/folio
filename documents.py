@@ -20,7 +20,8 @@ from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 from markdown import markdown
 
-MAX_BYTES = 25 * 1024 * 1024
+MIB = 1024 * 1024
+MAX_BYTES = 25 * MIB
 MAX_TEXT = 2_000_000
 MARKDOWN_SUFFIXES = {".md", ".markdown"}
 DOCUMENT_SUFFIXES = {".pdf", ".epub", ".txt", ".html", ".htm", ".xhtml"} | MARKDOWN_SUFFIXES
@@ -70,9 +71,9 @@ def public_address(address):
 
 
 def fetch_document(url, *, accept="text/html, application/pdf, application/epub+zip, text/plain, */*;q=0.5",
-                   authorization=None):
+                   authorization=None, max_bytes=MAX_BYTES, timeout=25):
     """Resolve, validate and pin each destination. Follow only validated redirects."""
-    deadline = time.monotonic() + 25
+    deadline = time.monotonic() + timeout
     credential_origin = None
     for hop in range(6):
         if len(url) > 4096 or re.search(r"[\x00-\x20\x7f\\]", url):
@@ -127,19 +128,19 @@ def fetch_document(url, *, accept="text/html, application/pdf, application/epub+
                 if response.getheader("Content-Encoding", "identity").lower() not in {"", "identity"}:
                     raise ImportError("The website sent an unsupported compression format.")
                 declared_length = response.getheader("Content-Length", "")
-                if declared_length.isdecimal() and int(declared_length) > MAX_BYTES:
-                    raise ImportError("This document exceeds the 25 MB limit.")
-                data = bytearray()
+                if declared_length.isdecimal() and int(declared_length) > max_bytes:
+                    raise ImportError(f"This document exceeds the {max_bytes // MIB} MB limit.")
+                data = io.BytesIO()
                 while True:
                     if time.monotonic() >= deadline:
                         raise ImportError("The download timed out. Try again.")
                     chunk = response.read1(65_536)
                     if not chunk:
                         break
-                    data.extend(chunk)
-                    if len(data) > MAX_BYTES:
-                        raise ImportError("This document exceeds the 25 MB limit.")
-                return bytes(data), response.headers.get_content_type(), response.headers.get_content_charset(), url
+                    if data.tell() + len(chunk) > max_bytes:
+                        raise ImportError(f"This document exceeds the {max_bytes // MIB} MB limit.")
+                    data.write(chunk)
+                return data.getvalue(), response.headers.get_content_type(), response.headers.get_content_charset(), url
             except ssl.SSLCertVerificationError as exc:
                 raise ImportError("The website's certificate could not be verified.") from exc
             except (OSError, http.client.HTTPException):
@@ -313,11 +314,11 @@ def pdf_image(data, index):
     return buffer
 
 
-def import_document(data, name, mime="", charset=None, source=""):
+def import_document(data, name, mime="", charset=None, source="", *, max_bytes=MAX_BYTES):
     if not data:
         raise ImportError("This file is empty.")
-    if len(data) > MAX_BYTES:
-        raise ImportError("This document exceeds the 25 MB limit.")
+    if len(data) > max_bytes:
+        raise ImportError(f"This document exceeds the {max_bytes // MIB} MB limit.")
     name = name or "document"
     suffix = PurePosixPath(unquote(name)).suffix.lower()
     if b"%PDF-" in data[:1024] or mime == "application/pdf" or suffix == ".pdf":

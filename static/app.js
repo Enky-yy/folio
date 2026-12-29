@@ -73,7 +73,7 @@ function drawImport(method = 'url', url = '') {
 function drawRepository(result, url) {
   const hasFiles = result.files.length > 0;
   const description = hasFiles ? safe(result.repository)
-    : 'No supported documents up to 25 MB were found in ' + safe(result.repository) + '.';
+    : 'No supported documents up to 100 MB were found in ' + safe(result.repository) + '.';
   importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">Choose a GitHub file</h2>'
     + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + description + '</p>'
     + '<form id="import-form" data-method="url">' + (hasFiles

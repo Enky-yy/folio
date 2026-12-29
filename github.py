@@ -5,12 +5,14 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
-from documents import DOCUMENT_SUFFIXES, MAX_BYTES, DownloadHTTPError, fetch_document
+from documents import DOCUMENT_SUFFIXES, MIB, DownloadHTTPError, fetch_document
 from documents import ImportError as DocumentImportError
 
 RAW_HOST = "https://raw.githubusercontent.com/"
 GITHUB_MEDIA_TYPE = "application/vnd.github+json"
 GITHUB_RAW_MEDIA_TYPE = "application/vnd.github.raw+json"
+GITHUB_MAX_BYTES = 100 * MIB
+GITHUB_DOWNLOAD_OPTIONS = {"max_bytes": GITHUB_MAX_BYTES, "timeout": 60}
 MAX_LIST_FILES = 300
 
 
@@ -47,6 +49,19 @@ def github_target(url):
     return url, None
 
 
+def is_github_download(url):
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.hostname in {"raw.githubusercontent.com", "media.githubusercontent.com",
+                           "release-assets.githubusercontent.com"}:
+        return True
+    return parsed.hostname in {"github.com", "www.github.com"} and bool(
+        re.match(r"^/[^/]+/[^/]+/releases/download/", parsed.path)
+    )
+
+
 def github_error(error, token):
     if error.rate_limited:
         detail = "Try again later." if token else "Try again later or set FOLIO_GITHUB_TOKEN on the server."
@@ -64,10 +79,11 @@ def github_error(error, token):
 
 def github_api(path, token, *, accept=GITHUB_MEDIA_TYPE):
     url = "https://api.github.com" + path
+    options = GITHUB_DOWNLOAD_OPTIONS if accept == GITHUB_RAW_MEDIA_TYPE else {}
     try:
         if token:
-            return fetch_document(url, accept=accept, authorization=f"Bearer {token}")
-        return fetch_document(url, accept=accept)
+            return fetch_document(url, accept=accept, authorization=f"Bearer {token}", **options)
+        return fetch_document(url, accept=accept, **options)
     except DownloadHTTPError as error:
         message = github_error(error, token)
         if message is error:
@@ -136,7 +152,7 @@ def repository_files(repository, token=None):
         path = entry.get("path")
         size = entry.get("size")
         if (not isinstance(path, str) or PurePosixPath(path).suffix.lower() not in DOCUMENT_SUFFIXES
-                or type(size) is not int or not 0 < size <= MAX_BYTES):
+                or type(size) is not int or not 0 < size <= GITHUB_MAX_BYTES):
             continue
         url = prefix + quote(path)
         if len(url) <= 4096:

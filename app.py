@@ -23,7 +23,13 @@ from documents import (
     pdf_image,
 )
 from documents import ImportError as DocumentImportError
-from github import github_file_after_error, github_target, repository_files
+from github import (
+    GITHUB_DOWNLOAD_OPTIONS,
+    github_file_after_error,
+    github_target,
+    is_github_download,
+    repository_files,
+)
 from samples import SAMPLES
 
 ROOT = Path(__file__).resolve().parent
@@ -244,15 +250,17 @@ def create_app(database=None, allowed_hosts=()):
             url, repository = github_target(url.strip())
             if repository:
                 return jsonify(repository_files(repository, github_token))
+            download_options = GITHUB_DOWNLOAD_OPTIONS if is_github_download(url) else {}
             try:
-                download = fetch_document(url)
+                download = fetch_document(url, **download_options)
             except DownloadHTTPError as error:
                 download = github_file_after_error(url, github_token, error)
                 if download is None:
                     raise
             data, mime, charset, final_url = download
             name = PurePosixPath(urlsplit(final_url).path).name or urlsplit(final_url).hostname
-            document = import_document(data, name, mime, charset, final_url)
+            document = import_document(data, name, mime, charset, final_url,
+                                       max_bytes=download_options.get("max_bytes", MAX_BYTES))
         else:
             upload = request.files.get("file")
             if upload is None or not upload.filename:
