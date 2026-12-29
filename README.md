@@ -1,6 +1,6 @@
 # Folio
 
-Folio is a personal document library and reader for phones and laptops. Add a public URL or upload a document, then reopen it at your last reading position. Use the bookmark button to save a place and select text to highlight it. The library has separate views for your bookmarks and highlights.
+Folio is a document reader for phones and laptops with shared and private libraries. Each account has its own reading position, bookmarks, and highlights.
 
 ## Run on your laptop
 
@@ -9,27 +9,35 @@ Use Python 3.11 or newer.
 ```sh
 python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python app.py --set-owner-password
 .venv/bin/python app.py
 ```
 
-Open [Folio on your laptop](http://127.0.0.1:8000).
+Sign in as `folio` with the password you just set. Open [Folio on your laptop](http://127.0.0.1:8000).
 
 ## Open the same library on your phone
 
 On a trusted home network, run the same server with `python app.py --host 0.0.0.0` using the virtual environment. Connect your phone to the same network and open port 8000 at your laptop’s local IP address. The server prints the address at startup. If your device uses another hostname or IP, add it with `--allow-host`.
 
-Folio is a single-user server. Your laptop must be running the server while you read on your phone. Keep a password-free local instance on a trusted network.
+Your laptop must be running the server while you read on your phone. Use a trusted network for local HTTP access.
+
+## Readers and shared documents
+
+- As the owner, open the account menu and choose **Owner dashboard** to create reader accounts, reset passwords, enable or disable access, and see last sign-ins and document counts. Share each reader’s credentials privately. Readers can change their password under **My account**.
+- Use **Publish document** in **Shared** or the owner dashboard to add a permanent document for signed-in readers. Only the owner can publish or remove a shared document. Readers can save their own annotations without changing the shared document.
+- Use **Add document → Upload file** to select a private document from your device. Private imports are limited to 25 MiB and become unavailable after 12 hours, along with their reading state and annotations. The server removes expired records during its periodic request and health-probe cleanup.
+- Upgrading an existing library keeps previous uploads and reading state in the owner’s account. The bundled sample books appear in the shared library.
 
 ## Import from GitHub
 
 Open **Add document → Web link** and paste a GitHub URL.
 
-Folio accepts GitHub files up to 100 MiB (104,857,600 bytes).
+The owner can publish GitHub files up to 100 MiB (104,857,600 bytes) to the shared library. Personal GitHub imports have the 25 MiB private document limit.
 
 - Paste a repository’s main URL, such as `https://github.com/owner/repository`, to choose a readable file from its default branch. The picker shows up to 300 matches. For a file outside that list, paste its file link directly.
 - Paste a file’s GitHub page or raw URL to import that file directly. Folio fetches the file contents and saves a copy in your library.
 
-For a private repository or GitHub API rate limits, add `FOLIO_GITHUB_TOKEN` in your Render service’s **Environment** page. Use a fine-grained GitHub personal access token scoped to the repositories you want to read, with **Contents: Read-only** permission. The token is used for server-side GitHub API requests. See [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+For a private repository or GitHub API rate limits, add `FOLIO_GITHUB_TOKEN` in your Render service’s **Environment** page. Use a fine-grained GitHub personal access token scoped to the repositories you want to read, with **Contents: Read-only** permission. The token is used for server-side GitHub requests initiated by the owner. See [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
 ## Deploy on Render
 
@@ -37,7 +45,7 @@ Put this project in a Git repository with `render.yaml` at its root and connect 
 
 Render calls `GET /healthz` to check the app and its SQLite database. For an existing Render web service, set its **Health Check Path** to `/healthz`. For a custom domain, add its hostname to `FOLIO_ALLOWED_HOSTS` in the service's environment. Use a comma between multiple hostnames. See [Render health checks](https://render.com/docs/health-checks).
 
-To sign in on each device, use the username `folio` and the value of `FOLIO_PASSWORD` from your Render service's Environment page. The Blueprint generates this password. Requests to `/healthz` can run without signing in.
+On first launch, Folio uses `FOLIO_PASSWORD` from the Render service’s Environment page to create the owner account `folio`. The Blueprint generates this initial password. Once the account exists, change its password under **My account**, or reset it from the server with `python app.py --set-owner-password`. Requests to `/healthz` can run without signing in.
 
 Paid compute stays running while idle. Render's free web services sleep and their local filesystem is temporary. See [free service limits](https://render.com/docs/free) and [persistent disks](https://render.com/docs/disks).
 

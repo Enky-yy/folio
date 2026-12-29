@@ -77,9 +77,8 @@ def github_error(error, token):
     return error
 
 
-def github_api(path, token, *, accept=GITHUB_MEDIA_TYPE):
+def github_api(path, token, *, accept=GITHUB_MEDIA_TYPE, **options):
     url = "https://api.github.com" + path
-    options = GITHUB_DOWNLOAD_OPTIONS if accept == GITHUB_RAW_MEDIA_TYPE else {}
     try:
         if token:
             return fetch_document(url, accept=accept, authorization=f"Bearer {token}", **options)
@@ -99,7 +98,7 @@ def github_json(path, token):
         raise DocumentImportError("GitHub returned a response Folio could not read.") from exc
 
 
-def github_file_after_error(url, token, error):
+def github_file_after_error(url, token, error, *, max_bytes=GITHUB_MAX_BYTES):
     """Use the authenticated Contents API when a GitHub raw URL denies access."""
     if not url.startswith(RAW_HOST) or error.status not in {401, 403, 404, 429}:
         return None
@@ -121,11 +120,12 @@ def github_file_after_error(url, token, error):
     if not token:
         raise github_error(error, token) from error
     contents = f"/repos/{owner}/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}"
-    data, mime, charset, _ = github_api(contents, token, accept=GITHUB_RAW_MEDIA_TYPE)
+    options = {**GITHUB_DOWNLOAD_OPTIONS, "max_bytes": max_bytes}
+    data, mime, charset, _ = github_api(contents, token, accept=GITHUB_RAW_MEDIA_TYPE, **options)
     return data, mime, charset, url.partition("?")[0].partition("#")[0]
 
 
-def repository_files(repository, token=None):
+def repository_files(repository, token=None, *, max_bytes=GITHUB_MAX_BYTES):
     repo_path = f"/repos/{repository}"
     try:
         latest = github_json(f"{repo_path}/commits?per_page=1", token)
@@ -152,7 +152,7 @@ def repository_files(repository, token=None):
         path = entry.get("path")
         size = entry.get("size")
         if (not isinstance(path, str) or PurePosixPath(path).suffix.lower() not in DOCUMENT_SUFFIXES
-                or type(size) is not int or not 0 < size <= GITHUB_MAX_BYTES):
+                or type(size) is not int or not 0 < size <= max_bytes):
             continue
         url = prefix + quote(path)
         if len(url) <= 4096:

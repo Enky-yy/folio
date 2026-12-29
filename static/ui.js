@@ -51,7 +51,12 @@ export async function api(path, { method = 'GET', body, keepalive = false } = {}
   }
   if (response.status === 204) return null;
   const result = await response.json().catch(() => null);
-  if (!response.ok || !result) throw new Error(result?.error || 'Folio could not finish that request. Try again.');
+  if (!response.ok || !result) {
+    const error = new Error(result?.error || 'Folio could not finish that request. Try again.');
+    error.status = response.status;
+    if (response.status === 401 && path !== '/login') window.dispatchEvent(new Event('folio-session-ended'));
+    throw error;
+  }
   return result;
 }
 

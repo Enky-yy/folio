@@ -5,16 +5,16 @@ import json
 import os
 import socket
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing
+from getpass import getpass
 from pathlib import Path, PurePosixPath
-from secrets import compare_digest
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from flask import Flask, abort, jsonify, request, send_file
-from werkzeug.datastructures import WWWAuthenticate
+from flask import Flask, abort, g, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 
+from auth import account_record, owner_account, register_auth, require_owner
 from documents import (
     MAX_BYTES,
     DownloadHTTPError,
@@ -25,77 +25,30 @@ from documents import (
 from documents import ImportError as DocumentImportError
 from github import (
     GITHUB_DOWNLOAD_OPTIONS,
+    GITHUB_MAX_BYTES,
     github_file_after_error,
     github_target,
     is_github_download,
     repository_files,
 )
-from samples import SAMPLES
+from storage import (
+    DOCUMENT_VISIBLE,
+    connect,
+    initialize,
+    read_documents,
+    write_document,
+)
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {"yellow", "green", "pink", "lilac"}
-LIST_FIELDS = """id, title, author, kind, source, cover, section_count, added_at, read_at,
-                 position, progress"""
-
-
-@contextmanager
-def connect(path):
-    db = sqlite3.connect(path, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    try:
-        with db:
-            yield db
-    finally:
-        db.close()
-
-
-def write_document(db, document):
-    identifier = document.get("id") or uuid4().hex
-    sections = document["sections"]
-    db.execute(
-        """INSERT INTO documents (id, title, author, kind, source, cover, sections, section_count, binary)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (identifier, document["title"], document["author"], document["kind"], document["source"],
-         document.get("cover", ""), json.dumps(sections, ensure_ascii=False), len(sections), document["binary"]),
-    )
-    return identifier
-
-
-def initialize(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with connect(path) as db:
-        db.execute("PRAGMA journal_mode = WAL")
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS documents (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
-                kind TEXT NOT NULL, source TEXT NOT NULL, cover TEXT NOT NULL,
-                sections TEXT NOT NULL, section_count INTEGER NOT NULL, binary BLOB,
-                added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, read_at TEXT,
-                position TEXT, progress INTEGER NOT NULL DEFAULT 0,
-                position_session TEXT, position_sequence INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS marks (
-                id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL, start TEXT NOT NULL, end TEXT, quote TEXT NOT NULL,
-                color TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY);
-        """)
-        seeded = db.execute("INSERT OR IGNORE INTO metadata VALUES ('samples')").rowcount
-        if seeded:
-            for document in SAMPLES:
-                write_document(db, document)
-            db.execute(
-                """UPDATE documents SET position = ?, progress = 25, read_at = CURRENT_TIMESTAMP
-                   WHERE id = ?""",
-                (json.dumps({"section": 1, "block": 0, "offset": 0}), SAMPLES[0]["id"]),
-            )
 
 
 def document_record(row):
     result = dict(row)
     result["position"] = json.loads(result["position"]) if result["position"] else None
+    result["shared"] = bool(result["shared"])
+    if result["shared"] and g.account["role"] != "owner":
+        result["source"] = ""
     if "sections" in result:
         result["sections"] = json.loads(result["sections"])
     return result
@@ -103,16 +56,16 @@ def document_record(row):
 
 def mark_record(row):
     result = dict(row)
+    result.pop("user_id", None)
     result["start"] = json.loads(result["start"])
     result["end"] = json.loads(result["end"]) if result["end"] else None
     return result
 
 
 def document_row(db, identifier, include_sections=False):
-    fields = LIST_FIELDS + (", sections" if include_sections else "")
-    row = db.execute(f"SELECT {fields} FROM documents WHERE id = ?", (identifier,)).fetchone()
+    row = read_documents(db, g.account["id"], identifier, include_sections)
     if row is None:
-        abort(404, "This document is no longer in the library.")
+        abort(404, "This document is unavailable or has expired.")
     return row
 
 
@@ -169,33 +122,21 @@ def create_app(database=None, allowed_hosts=()):
     app = Flask(__name__)
     path = Path(database or os.environ.get("FOLIO_DB", ROOT / "data" / "folio.sqlite3"))
     render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
-    password = os.environ.get("FOLIO_PASSWORD", "").encode()
+    password = os.environ.get("FOLIO_PASSWORD")
     github_token = os.environ.get("FOLIO_GITHUB_TOKEN", "").strip()
-    if render_host and not password:
-        raise RuntimeError("Set FOLIO_PASSWORD before running Folio on Render.")
     extra_hosts = {host.strip() for host in os.environ.get("FOLIO_ALLOWED_HOSTS", "").split(",") if host.strip()}
     if render_host:
         extra_hosts.add(render_host)
     initialize(path)
+    if not owner_account(path, password) and render_host:
+        raise RuntimeError("Set FOLIO_PASSWORD to create your Folio owner account on Render.")
     read_db = path.resolve().as_uri() + "?mode=ro"
     app.config.update(
         MAX_CONTENT_LENGTH=MAX_BYTES + 1024 * 1024,
         TRUSTED_HOSTS=list(trusted_hosts().union(allowed_hosts, extra_hosts)),
     )
 
-    @app.before_request
-    def protect_library():
-        if password and request.endpoint not in {None, "health"}:
-            auth = request.authorization
-            if (auth is None or auth.type != "basic" or auth.username != "folio"
-                    or not compare_digest((auth.password or "").encode(), password)):
-                response = jsonify(error="Sign in to your Folio library.")
-                response.status_code = 401
-                response.headers["WWW-Authenticate"] = str(WWWAuthenticate("basic", {"realm": "Folio", "charset": "UTF-8"}))
-                response.headers["Cache-Control"] = "no-store"
-                return response
-        if request.method in {"POST", "PATCH", "DELETE"} and request.headers.get("X-Folio-Request") != "1":
-            abort(403, "Open Folio in your browser to change your library.")
+    register_auth(app, path, json_body, secure=bool(render_host))
 
     @app.after_request
     def response_headers(response):
@@ -211,7 +152,7 @@ def create_app(database=None, allowed_hosts=()):
     @app.errorhandler(HTTPException)
     def http_error(error):
         if request.path.startswith("/api/"):
-            message = "This file exceeds the 25 MB limit." if error.code == 413 else error.description
+            message = "This file exceeds the 25 MB limit." if error.code == 413 and request.endpoint == "add_document" else error.description
             return jsonify(error=message), error.code
         return error
 
@@ -234,47 +175,63 @@ def create_app(database=None, allowed_hosts=()):
 
     @app.get("/api/library")
     def library():
+        user = g.account
         with connect(path) as db:
-            docs = db.execute(
-                f"SELECT {LIST_FIELDS} FROM documents ORDER BY added_at DESC, rowid ASC"
+            docs = read_documents(db, user["id"])
+            marks = db.execute(
+                f"""SELECT m.* FROM marks m JOIN documents d ON d.id = m.document_id
+                    WHERE m.user_id = ? AND {DOCUMENT_VISIBLE}
+                    ORDER BY m.created_at DESC, m.rowid DESC""",
+                (user["id"], user["id"]),
             ).fetchall()
-            marks = db.execute("SELECT * FROM marks ORDER BY created_at DESC, rowid DESC").fetchall()
-        return jsonify(documents=[document_record(row) for row in docs], marks=[mark_record(row) for row in marks])
+        return jsonify(documents=[document_record(row) for row in docs],
+                       marks=[mark_record(row) for row in marks], user=account_record(user))
 
     @app.post("/api/import")
     def add_document():
+        scope = request.args.get("scope", "personal")
+        if scope not in {"personal", "shared"}:
+            abort(400, "Choose your personal library or the shared library.")
+        shared = scope == "shared"
+        user = g.account
+        if shared:
+            require_owner()
         if request.is_json:
             url = json_body().get("url")
             if not isinstance(url, str) or not url.strip():
                 abort(400, "Enter a public web address.")
             url, repository = github_target(url.strip())
+            token = github_token if user["role"] == "owner" else ""
             if repository:
-                return jsonify(repository_files(repository, github_token))
-            download_options = GITHUB_DOWNLOAD_OPTIONS if is_github_download(url) else {}
+                return jsonify(repository_files(repository, token, max_bytes=GITHUB_MAX_BYTES if shared else MAX_BYTES))
+            download_options = GITHUB_DOWNLOAD_OPTIONS if shared and is_github_download(url) else {}
+            max_bytes = download_options.get("max_bytes", MAX_BYTES)
             try:
                 download = fetch_document(url, **download_options)
             except DownloadHTTPError as error:
-                download = github_file_after_error(url, github_token, error)
+                download = github_file_after_error(url, token, error, max_bytes=max_bytes)
                 if download is None:
                     raise
             data, mime, charset, final_url = download
-            name = PurePosixPath(urlsplit(final_url).path).name or urlsplit(final_url).hostname
-            document = import_document(data, name, mime, charset, final_url,
-                                       max_bytes=download_options.get("max_bytes", MAX_BYTES))
+            parsed = urlsplit(final_url)
+            name = PurePosixPath(parsed.path).name or parsed.hostname
+            document = import_document(data, name, mime, charset, final_url, max_bytes=max_bytes)
         else:
             upload = request.files.get("file")
             if upload is None or not upload.filename:
                 abort(400, "Choose a file to add.")
             document = import_document(upload.stream.read(MAX_BYTES + 1), upload.filename, upload.mimetype)
         with connect(path) as db:
+            db.execute("BEGIN IMMEDIATE")
             if document["source"]:
-                db.execute("BEGIN IMMEDIATE")
                 existing = db.execute(
-                    "SELECT id FROM documents WHERE source = ?", (document["source"],)
+                    """SELECT id FROM documents WHERE source = ? AND shared = ?
+                       AND (shared = 1 OR owner_id = ?) AND (expires_at IS NULL OR expires_at > unixepoch())""",
+                    (document["source"], shared, user["id"]),
                 ).fetchone()
                 if existing:
                     return jsonify(id=existing["id"], existing=True)
-            identifier = write_document(db, document)
+            identifier = write_document(db, document, owner_id=user["id"], shared=shared)
         return jsonify(id=identifier), 201
 
     @app.get("/api/documents/<identifier>")
@@ -282,19 +239,22 @@ def create_app(database=None, allowed_hosts=()):
         with connect(path) as db:
             document = document_record(document_row(db, identifier, include_sections=True))
             rows = db.execute(
-                "SELECT * FROM marks WHERE document_id = ? ORDER BY created_at DESC, rowid DESC",
-                (identifier,),
+                "SELECT * FROM marks WHERE document_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC",
+                (identifier, g.account["id"]),
             ).fetchall()
         return jsonify(document=document, marks=[mark_record(row) for row in rows])
 
     @app.get("/api/documents/<identifier>/page/<int:index>")
     def render_page(identifier, index):
         with connect(path) as db:
-            document = document_row(db, identifier)
-            if document["kind"] != "pdf" or index >= document["section_count"]:
-                abort(404, "That PDF page could not be found.")
-            data = db.execute("SELECT binary FROM documents WHERE id = ?", (identifier,)).fetchone()[0]
-        return send_file(pdf_image(data, index), mimetype="image/png")
+            row = db.execute(
+                f"""SELECT d.binary FROM documents d WHERE d.id = ? AND d.kind = 'pdf'
+                    AND d.section_count > ? AND {DOCUMENT_VISIBLE}""",
+                (identifier, index, g.account["id"]),
+            ).fetchone()
+        if row is None or row["binary"] is None:
+            abort(404, "That PDF page is unavailable or has expired.")
+        return send_file(pdf_image(row["binary"], index), mimetype="image/png")
 
     @app.patch("/api/documents/<identifier>/position")
     def update_position(identifier):
@@ -305,13 +265,20 @@ def create_app(database=None, allowed_hosts=()):
                 or type(sequence) is not int or not 0 < sequence < 2**53):
             abort(400, "This reading location could not be saved.")
         with connect(path) as db:
+            db.execute("BEGIN IMMEDIATE")
             document = document_row(db, identifier, include_sections=True)
             position = anchor(value.get("position"), json.loads(document["sections"]))
             db.execute(
-                """UPDATE documents SET position = ?, progress = ?, read_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
-                                          position_session = ?, position_sequence = ?
-                   WHERE id = ? AND (position_session IS NOT ? OR position_sequence < ?)""",
-                (json.dumps(position), progress, session, sequence, identifier, session, sequence),
+                """INSERT INTO reading_state (user_id, document_id, position, progress, read_at,
+                                               position_session, position_sequence)
+                   VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'), ?, ?)
+                   ON CONFLICT(user_id, document_id) DO UPDATE SET
+                       position = excluded.position, progress = excluded.progress,
+                       read_at = excluded.read_at, position_session = excluded.position_session,
+                       position_sequence = excluded.position_sequence
+                   WHERE reading_state.position_session IS NOT excluded.position_session
+                      OR reading_state.position_sequence < excluded.position_sequence""",
+                (g.account["id"], identifier, json.dumps(position), progress, session, sequence),
             )
         return "", 204
 
@@ -322,6 +289,7 @@ def create_app(database=None, allowed_hosts=()):
         if kind not in ("bookmark", "highlight"):
             abort(400, "Choose a bookmark or highlight.")
         with connect(path) as db:
+            db.execute("BEGIN IMMEDIATE")
             document = document_row(db, identifier, include_sections=True)
             sections = json.loads(document["sections"])
             start = anchor(value.get("start"), sections)
@@ -339,8 +307,10 @@ def create_app(database=None, allowed_hosts=()):
                 quote = sec["blocks"][start["block"]]["text"][:180] if sec["blocks"] else sec["title"]
             mark_id = uuid4().hex
             db.execute(
-                "INSERT INTO marks (id, document_id, kind, start, end, quote, color) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (mark_id, identifier, kind, json.dumps(start), json.dumps(end) if end else None, quote, color),
+                """INSERT INTO marks (id, document_id, kind, start, end, quote, color, user_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (mark_id, identifier, kind, json.dumps(start), json.dumps(end) if end else None,
+                 quote, color, g.account["id"]),
             )
             row = db.execute("SELECT * FROM marks WHERE id = ?", (mark_id,)).fetchone()
         return jsonify(mark_record(row)), 201
@@ -348,12 +318,16 @@ def create_app(database=None, allowed_hosts=()):
     @app.delete("/api/marks/<identifier>")
     def delete_mark(identifier):
         with connect(path) as db:
-            db.execute("DELETE FROM marks WHERE id = ?", (identifier,))
+            db.execute("DELETE FROM marks WHERE id = ? AND user_id = ?", (identifier, g.account["id"]))
         return "", 204
 
     @app.delete("/api/documents/<identifier>")
     def delete_document(identifier):
         with connect(path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            doc = document_row(db, identifier)
+            if doc["shared"]:
+                require_owner()
             db.execute("DELETE FROM documents WHERE id = ?", (identifier,))
         return "", 204
 
@@ -366,6 +340,19 @@ if __name__ == "__main__":
     cli.add_argument("--port", default=8000, type=int)
     cli.add_argument("--allow-host", action="append", default=[], help="Additional hostname or IP for this server.")
     cli.add_argument("--database", type=Path, help="Path to the SQLite library.")
+    cli.add_argument("--set-owner-password", action="store_true", help="Create or reset the owner password.")
     args = cli.parse_args()
+    if args.set_owner_password:
+        path = Path(args.database or os.environ.get("FOLIO_DB", ROOT / "data" / "folio.sqlite3"))
+        password = getpass("New password for folio: ")
+        if password != getpass("Confirm password: "):
+            cli.error("The passwords do not match.")
+        initialize(path)
+        try:
+            owner_account(path, password, reset=True)
+        except ValueError as error:
+            cli.error(str(error))
+        print("The owner password is ready. Sign in as folio.")
+        raise SystemExit(0)
     app = create_app(args.database, allowed_hosts=[args.host, *args.allow_host])
     app.run(host=args.host, port=args.port)

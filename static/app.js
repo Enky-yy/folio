@@ -1,16 +1,20 @@
 import { api, emptyState, icon, iconButton, readerLink, safe, toast } from './ui.js';
 import { libraryContent, libraryLayout, nav } from './library.js';
 import { openReader } from './reader.js';
+import { accountContent, loginLayout, ownerContent } from './accounts.js';
 
 const root = document.querySelector('#app');
 const importDialog = document.querySelector('#import-dialog');
 const confirmDialog = document.querySelector('#confirm-dialog');
 let library = { documents: [], marks: [] };
+let account = null;
 let view = 'library';
 let stopReader = null;
 let renderId = 0;
 let importing = false;
+let importScope = 'personal';
 let lookup = '';
+let expiryTimer;
 
 function filterLibrary() {
   const content = document.querySelector('#library-content');
@@ -19,6 +23,7 @@ function filterLibrary() {
 
 async function route() {
   const id = ++renderId;
+  clearTimeout(expiryTimer);
   const [requested, documentId, markId] = location.hash.slice(1).split('/');
   const stop = stopReader;
   stopReader = null;
@@ -28,24 +33,45 @@ async function route() {
     root.innerHTML = '<div class="initial-loading" role="status">Opening ' + (requested === 'read' ? 'document' : 'library') + '…</div>';
   }
   try {
+    if (!account) {
+      const session = await api('/session');
+      if (id !== renderId) return;
+      if (!session.user) {
+        document.title = 'Sign in | Folio';
+        root.innerHTML = loginLayout(session.setup_required);
+        return;
+      }
+      account = session.user;
+    }
     if (requested === 'read' && documentId) {
       const detail = await api('/documents/' + encodeURIComponent(decodeURIComponent(documentId)));
       if (id !== renderId) return;
       document.title = detail.document.title + ' | Folio';
       stopReader = openReader(root, detail, markId && decodeURIComponent(markId), view);
+      if (detail.document.expires_at) {
+        expiryTimer = setTimeout(() => {
+          location.hash = '#personal';
+          toast('This personal document has expired.');
+        }, Math.max(0, detail.document.expires_at * 1000 - Date.now()));
+      }
       window.scrollTo(0, 0);
       return;
     }
-    const nextView = Object.hasOwn(nav, requested) ? requested : 'library';
-    const data = await api('/library');
+    const wantsOwner = requested === 'owner' && account.role === 'owner';
+    const nextView = Object.hasOwn(nav, requested) || requested === 'account' || wantsOwner ? requested : 'library';
+    const [data, overview] = await Promise.all([api('/library'), wantsOwner ? api('/owner') : null]);
     if (id !== renderId) return;
     library = data;
     if (view !== nextView || stop) lookup = '';
     view = nextView;
-    document.title = nav[view][0] + ' | Folio';
-    root.innerHTML = libraryLayout(view, library);
+    document.title = (nav[view]?.[0] || (wantsOwner ? 'Owner dashboard' : 'My account')) + ' | Folio';
+    root.innerHTML = libraryLayout(view, library, account);
     document.querySelector('#library-search').value = lookup;
-    filterLibrary();
+    if (wantsOwner || view === 'account') {
+      document.querySelector('#library-content').innerHTML = wantsOwner ? ownerContent(overview) : accountContent(account);
+    } else {
+      filterLibrary();
+    }
     if (stop) window.scrollTo(0, 0);
   } catch (error) {
     if (id !== renderId) return;
@@ -55,10 +81,30 @@ async function route() {
   }
 }
 
-function drawImport(method = 'url', url = '') {
+function clearAccount() {
+  ++renderId;
+  clearTimeout(expiryTimer);
+  const stop = stopReader;
+  stopReader = null;
+  account = null;
+  library = { documents: [], marks: [] };
+  lookup = '';
+  view = 'library';
+  if (importDialog.open) importDialog.close();
+  if (confirmDialog.open) confirmDialog.close();
+  if (stop) void stop();
+  document.title = 'Sign in | Folio';
+  root.innerHTML = loginLayout(false);
+}
+
+function drawImport(method = 'file', url = '') {
   const isUrl = method === 'url';
-  importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">Add document</h2>'
-    + iconButton('close', 'Close', 'data-close-import') + '</div><p>Paste a public document or GitHub repository link, or upload a file.</p>'
+  const shared = importScope === 'shared';
+  const label = shared ? 'Publish document' : 'Add document';
+  const detail = shared ? 'Readers can open published documents in the shared library.'
+    : 'Your private copy expires after 12 hours. The file limit is 25 MiB.';
+  importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">' + label + '</h2>'
+    + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + detail + '</p>'
     + '<div class="dialog-tabs" role="group" aria-label="Import method"><button type="button" data-import-method="url" aria-pressed="'
     + isUrl + '">' + icon('link', 17) + ' Web link</button><button type="button" data-import-method="file" aria-pressed="'
     + !isUrl + '">' + icon('upload', 17) + ' Upload file</button></div>'
@@ -67,13 +113,13 @@ function drawImport(method = 'url', url = '') {
       : 'PDF, EPUB, Markdown, TXT or HTML<input name="file" type="file" accept=".pdf,.epub,.md,.markdown,.txt,.html,.htm,.xhtml" required>')
     + '</label><p class="form-error" role="alert" hidden></p><div class="dialog-actions">'
     + '<button type="button" class="secondary" data-close-import>Cancel</button>'
-    + '<button type="submit" class="primary">Add document</button></div></form></div>';
+    + '<button type="submit" class="primary">' + label + '</button></div></form></div>';
 }
 
 function drawRepository(result, url) {
   const hasFiles = result.files.length > 0;
   const description = hasFiles ? safe(result.repository)
-    : 'No supported documents up to 100 MB were found in ' + safe(result.repository) + '.';
+    : 'No supported documents up to ' + (importScope === 'shared' ? '100' : '25') + ' MiB were found in ' + safe(result.repository) + '.';
   importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">Choose a GitHub file</h2>'
     + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + description + '</p>'
     + '<form id="import-form" data-method="url">' + (hasFiles
@@ -83,12 +129,14 @@ function drawRepository(result, url) {
     + (result.truncated ? '<p class="form-hint">This list is partial. Paste a direct link to add a file you don’t see.</p>' : '')
     + '<p class="form-error" role="alert" hidden></p><div class="dialog-actions">'
     + '<button type="button" class="secondary" data-import-method="url" data-import-url="' + safe(url) + '">Back</button>'
-    + (hasFiles ? '<button type="submit" class="primary">Add document</button>' : '') + '</div></form></div>';
+    + (hasFiles ? '<button type="submit" class="primary">' + (importScope === 'shared' ? 'Publish document' : 'Add document') + '</button>' : '')
+    + '</div></form></div>';
   importDialog.querySelector('select, [data-import-url]')?.focus();
 }
 
-function showImport() {
+function showImport(scope) {
   if (importDialog.open) return;
+  importScope = scope === 'shared' && account?.role === 'owner' ? 'shared' : 'personal';
   drawImport();
   importDialog.showModal();
   importDialog.querySelector('input').focus();
@@ -115,16 +163,18 @@ importDialog.addEventListener('submit', async event => {
     importing = false;
     return;
   }
+  const label = submit.textContent;
   controls.forEach(control => { control.disabled = true; });
-  submit.textContent = 'Adding document…';
+  submit.textContent = importScope === 'shared' ? 'Publishing document…' : 'Adding document…';
   try {
-    const result = await api('/import', { method: 'POST', body });
+    const result = await api('/import?scope=' + importScope, { method: 'POST', body });
     if (Array.isArray(result.files)) {
       drawRepository(result, body.url);
       return;
     }
     importDialog.close();
-    toast(result.existing ? 'This document is already in your library.' : 'Document added.');
+    toast(result.existing ? 'This document is already in the library.'
+      : importScope === 'shared' ? 'Document published.' : 'Document added.');
     location.hash = readerLink(result.id);
   } catch (problem) {
     error.textContent = problem.message;
@@ -132,7 +182,7 @@ importDialog.addEventListener('submit', async event => {
   } finally {
     importing = false;
     controls.forEach(control => { control.disabled = false; });
-    submit.textContent = 'Add document';
+    submit.textContent = label;
   }
 });
 
@@ -143,7 +193,7 @@ importDialog.addEventListener('cancel', event => {
 function confirmRemoval(doc) {
   confirmDialog.innerHTML = '<form method="dialog" class="dialog-body"><div class="dialog-head">'
     + '<h2 id="confirm-title">Remove document?</h2></div><p>“' + safe(doc.title)
-    + '” and its reading progress, bookmarks, and highlights will be removed.</p>'
+    + '” and its reading progress, bookmarks, and highlights will be removed' + (doc.shared ? ' for all readers' : '') + '.</p>'
     + '<div class="dialog-actions"><button class="secondary" value="cancel" autofocus>Cancel</button>'
     + '<button class="danger" value="remove">Remove document</button></div></form>';
   confirmDialog.returnValue = '';
@@ -166,9 +216,36 @@ document.addEventListener('click', async event => {
   document.querySelectorAll('.card-menu[open]').forEach(menu => {
     if (menu !== options) menu.open = false;
   });
+  document.querySelectorAll('.account-menu[open]').forEach(menu => {
+    if (!menu.contains(event.target)) menu.open = false;
+  });
   if (!button) return;
   const settings = button.dataset;
-  if ('import' in settings) showImport();
+  if ('import' in settings) showImport(settings.import);
+  if ('signOut' in settings) {
+    button.disabled = true;
+    try {
+      await api('/logout', { method: 'POST' });
+      clearAccount();
+      if (location.hash !== '#library') location.hash = '#library';
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message);
+    }
+  }
+  if ('readerAccess' in settings) {
+    button.disabled = true;
+    try {
+      await api('/owner/users/' + encodeURIComponent(settings.readerAccess), {
+        method: 'PATCH', body: { active: settings.active === 'true' },
+      });
+      await route();
+      toast(settings.active === 'true' ? 'Reader enabled.' : 'Reader disabled.');
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message);
+    }
+  }
   if ('closeImport' in settings && !importing) importDialog.close();
   if ('importMethod' in settings && !importing) {
     drawImport(settings.importMethod, settings.importUrl);
@@ -192,6 +269,39 @@ document.addEventListener('click', async event => {
   }
 });
 
+document.addEventListener('submit', async event => {
+  const form = event.target;
+  const endpoints = { 'signin-form': '/login', 'new-reader-form': '/owner/users', 'password-form': '/account/password' };
+  const reset = form.dataset.resetReader;
+  const path = reset ? '/owner/users/' + encodeURIComponent(reset) : endpoints[form.id];
+  if (!path) return;
+  event.preventDefault();
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled || !form.checkValidity()) return;
+  const body = Object.fromEntries(new FormData(form));
+  const message = form.querySelector('.form-error');
+  message.hidden = true;
+  button.disabled = true;
+  try {
+    const result = await api(path, { method: reset ? 'PATCH' : 'POST', body });
+    if (path === '/login') {
+      account = result.user;
+      await route();
+    } else if (path === '/account/password') {
+      clearAccount();
+      toast('Password updated. Sign in with your new password.');
+    } else {
+      await route();
+      toast(reset ? 'Reader password reset.' : 'Reader account created.');
+    }
+  } catch (error) {
+    message.textContent = error.message;
+    message.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 document.addEventListener('input', event => {
   if (event.target.id !== 'library-search') return;
   lookup = event.target.value;
@@ -200,11 +310,14 @@ document.addEventListener('input', event => {
 
 document.addEventListener('keydown', event => {
   const field = document.querySelector('#library-search');
-  if (event.key === '/' && field && !document.querySelector('dialog[open]')
+  if (event.key === '/' && field && !field.closest('[hidden]') && !document.querySelector('dialog[open]')
       && !event.ctrlKey && !event.metaKey && !event.target.closest?.('input, textarea, select, [contenteditable]')) {
     event.preventDefault();
     field.focus();
   }
+});
+window.addEventListener('folio-session-ended', () => {
+  if (account) clearAccount();
 });
 window.addEventListener('hashchange', route);
 void route();
