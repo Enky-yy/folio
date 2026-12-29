@@ -15,9 +15,15 @@ from flask import Flask, abort, jsonify, request, send_file
 from werkzeug.datastructures import WWWAuthenticate
 from werkzeug.exceptions import HTTPException
 
-from documents import MAX_BYTES, fetch_document, import_document, pdf_image
+from documents import (
+    MAX_BYTES,
+    DownloadHTTPError,
+    fetch_document,
+    import_document,
+    pdf_image,
+)
 from documents import ImportError as DocumentImportError
-from github import github_target, repository_files
+from github import github_file_after_error, github_target, repository_files
 from samples import SAMPLES
 
 ROOT = Path(__file__).resolve().parent
@@ -158,6 +164,7 @@ def create_app(database=None, allowed_hosts=()):
     path = Path(database or os.environ.get("FOLIO_DB", ROOT / "data" / "folio.sqlite3"))
     render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
     password = os.environ.get("FOLIO_PASSWORD", "").encode()
+    github_token = os.environ.get("FOLIO_GITHUB_TOKEN", "").strip()
     if render_host and not password:
         raise RuntimeError("Set FOLIO_PASSWORD before running Folio on Render.")
     extra_hosts = {host.strip() for host in os.environ.get("FOLIO_ALLOWED_HOSTS", "").split(",") if host.strip()}
@@ -236,8 +243,14 @@ def create_app(database=None, allowed_hosts=()):
                 abort(400, "Enter a public web address.")
             url, repository = github_target(url.strip())
             if repository:
-                return jsonify(repository_files(repository))
-            data, mime, charset, final_url = fetch_document(url)
+                return jsonify(repository_files(repository, github_token))
+            try:
+                download = fetch_document(url)
+            except DownloadHTTPError as error:
+                download = github_file_after_error(url, github_token, error)
+                if download is None:
+                    raise
+            data, mime, charset, final_url = download
             name = PurePosixPath(urlsplit(final_url).path).name or urlsplit(final_url).hostname
             document = import_document(data, name, mime, charset, final_url)
         else:

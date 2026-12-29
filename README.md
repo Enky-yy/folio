@@ -22,10 +22,12 @@ Folio is a single-user server. Your laptop must be running the server while you 
 
 ## Import from GitHub
 
-Open **Add document → Web link** and paste a public GitHub URL.
+Open **Add document → Web link** and paste a GitHub URL.
 
 - Paste a repository’s main URL, such as `https://github.com/owner/repository`, to choose a readable file from its default branch. The picker shows up to 300 matches. For a file outside that list, paste its file link directly.
 - Paste a file’s GitHub page or raw URL to import that file directly. Folio fetches the file contents and saves a copy in your library.
+
+For a private repository or GitHub API rate limits, add `FOLIO_GITHUB_TOKEN` in your Render service’s **Environment** page. Use a fine-grained GitHub personal access token scoped to the repositories you want to read, with **Contents: Read-only** permission. The token is used for server-side GitHub API requests. See [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
 ## Deploy on Render
 

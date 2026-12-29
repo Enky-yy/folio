@@ -1,15 +1,16 @@
-"""Resolve public GitHub file links and list readable files in a repository."""
+"""Resolve GitHub file links and list readable files in a repository."""
 
 import json
 import re
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
-from documents import DOCUMENT_SUFFIXES, MAX_BYTES, fetch_document
+from documents import DOCUMENT_SUFFIXES, MAX_BYTES, DownloadHTTPError, fetch_document
 from documents import ImportError as DocumentImportError
 
 RAW_HOST = "https://raw.githubusercontent.com/"
 GITHUB_MEDIA_TYPE = "application/vnd.github+json"
+GITHUB_RAW_MEDIA_TYPE = "application/vnd.github.raw+json"
 MAX_LIST_FILES = 300
 
 
@@ -46,25 +47,79 @@ def github_target(url):
     return url, None
 
 
-def github_json(path):
-    data, _, _, _ = fetch_document("https://api.github.com" + path, accept=GITHUB_MEDIA_TYPE)
+def github_error(error, token):
+    if error.rate_limited:
+        detail = "Try again later." if token else "Try again later or set FOLIO_GITHUB_TOKEN on the server."
+        return DocumentImportError(f"GitHub’s API rate limit was reached. {detail}")
+    if error.status == 401 and token:
+        return DocumentImportError("GitHub rejected the server token. Check or replace FOLIO_GITHUB_TOKEN.")
+    if error.status in {401, 403, 404}:
+        detail = (
+            "Check the link and give FOLIO_GITHUB_TOKEN Contents: Read-only access to this repository."
+            if token else "Check the link. For private repositories or denied requests, set FOLIO_GITHUB_TOKEN on the server."
+        )
+        return DocumentImportError(f"GitHub returned HTTP {error.status}. {detail}")
+    return error
+
+
+def github_api(path, token, *, accept=GITHUB_MEDIA_TYPE):
+    url = "https://api.github.com" + path
+    try:
+        if token:
+            return fetch_document(url, accept=accept, authorization=f"Bearer {token}")
+        return fetch_document(url, accept=accept)
+    except DownloadHTTPError as error:
+        message = github_error(error, token)
+        if message is error:
+            raise
+        raise message from error
+
+
+def github_json(path, token):
+    data, _, _, _ = github_api(path, token)
     try:
         return json.loads(data)
     except (UnicodeError, ValueError) as exc:
         raise DocumentImportError("GitHub returned a response Folio could not read.") from exc
 
 
-def repository_files(repository):
+def github_file_after_error(url, token, error):
+    """Use the authenticated Contents API when a GitHub raw URL denies access."""
+    if not url.startswith(RAW_HOST) or error.status not in {401, 403, 404, 429}:
+        return None
+    relative = urlsplit(url).path.lstrip("/")
+    owner, _, relative = relative.partition("/")
+    repo, _, relative = relative.partition("/")
+    if (not re.fullmatch(r"[A-Za-z0-9-]+", owner)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in {".", ".."}):
+        return None
+    for prefix in ("refs/heads/", "refs/tags/"):
+        if relative.startswith(prefix):
+            relative = relative.removeprefix(prefix)
+            break
+    encoded_ref, separator, encoded_path = relative.partition("/")
+    ref, path = unquote(encoded_ref), unquote(encoded_path)
+    if (not separator or not ref or any(part in {"", ".", ".."} for part in path.split("/"))
+            or PurePosixPath(path).suffix.lower() not in DOCUMENT_SUFFIXES):
+        return None
+    if not token:
+        raise github_error(error, token) from error
+    contents = f"/repos/{owner}/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}"
+    data, mime, charset, _ = github_api(contents, token, accept=GITHUB_RAW_MEDIA_TYPE)
+    return data, mime, charset, url.partition("?")[0].partition("#")[0]
+
+
+def repository_files(repository, token=None):
     repo_path = f"/repos/{repository}"
     try:
-        latest = github_json(f"{repo_path}/commits?per_page=1")
+        latest = github_json(f"{repo_path}/commits?per_page=1", token)
         if latest == []:
             raise DocumentImportError("This GitHub repository is empty.")
         commit = latest[0]["sha"]
         tree_sha = latest[0]["commit"]["tree"]["sha"]
         if not all(isinstance(ref, str) and re.fullmatch(r"[a-fA-F0-9]{40}", ref) for ref in (commit, tree_sha)):
             raise ValueError("Invalid GitHub object identifier")
-        tree = github_json(f"{repo_path}/git/trees/{tree_sha}?recursive=1")
+        tree = github_json(f"{repo_path}/git/trees/{tree_sha}?recursive=1", token)
         entries = tree["tree"]
         if not isinstance(entries, list):
             raise TypeError("Expected a GitHub tree listing")

@@ -34,6 +34,13 @@ class ImportError(ValueError):
     """A failure the reader can act on."""
 
 
+class DownloadHTTPError(ImportError):
+    def __init__(self, status, *, rate_limited=False):
+        super().__init__(f"The website returned HTTP {status}. Try a public document link.")
+        self.status = status
+        self.rate_limited = rate_limited
+
+
 class PublicHostConnection(http.client.HTTPConnection):
     def __init__(self, host, port, address, secure, timeout):
         super().__init__(host, port=port, timeout=timeout)
@@ -62,10 +69,12 @@ def public_address(address):
     return ip.version == 4 or not any(ip in network for network in BRIDGE_NETWORKS)
 
 
-def fetch_document(url, *, accept="text/html, application/pdf, application/epub+zip, text/plain, */*;q=0.5"):
+def fetch_document(url, *, accept="text/html, application/pdf, application/epub+zip, text/plain, */*;q=0.5",
+                   authorization=None):
     """Resolve, validate and pin each destination. Follow only validated redirects."""
     deadline = time.monotonic() + 25
-    for _ in range(6):
+    credential_origin = None
+    for hop in range(6):
         if len(url) > 4096 or re.search(r"[\x00-\x20\x7f\\]", url):
             raise ImportError("Enter a valid public web address.")
         try:
@@ -91,6 +100,13 @@ def fetch_document(url, *, accept="text/html, application/pdf, application/epub+
         query = quote(parsed.query, safe="/?%:@!$&'()*+,;=~")
         target = urlunsplit(("", "", path, query, ""))
         url = urlunsplit((parsed.scheme, parsed.netloc, path, query, ""))
+        if hop == 0 and secure:
+            credential_origin = (host, port)
+        if not secure or (host, port) != credential_origin:
+            authorization = None
+        headers = {"User-Agent": "FolioReader/1.0", "Accept": accept, "Accept-Encoding": "identity"}
+        if authorization:
+            headers["Authorization"] = authorization
         seen = set()
         for address in addresses:
             if address in seen or time.monotonic() >= deadline:
@@ -98,17 +114,16 @@ def fetch_document(url, *, accept="text/html, application/pdf, application/epub+
             seen.add(address)
             conn = PublicHostConnection(host, port, address, secure, min(7, deadline - time.monotonic()))
             try:
-                conn.request("GET", target, headers={
-                    "User-Agent": "FolioReader/1.0",
-                    "Accept": accept,
-                    "Accept-Encoding": "identity",
-                })
+                conn.request("GET", target, headers=headers)
                 response = conn.getresponse()
                 if response.status in {301, 302, 303, 307, 308} and response.getheader("Location"):
                     url = urljoin(url, response.getheader("Location"))
                     break
                 if response.status != 200:
-                    raise ImportError(f"The website returned HTTP {response.status}. Try a public document link.")
+                    rate_limited = response.status == 429 or response.status == 403 and (
+                        response.getheader("X-RateLimit-Remaining") == "0" or bool(response.getheader("Retry-After"))
+                    )
+                    raise DownloadHTTPError(response.status, rate_limited=rate_limited)
                 if response.getheader("Content-Encoding", "identity").lower() not in {"", "identity"}:
                     raise ImportError("The website sent an unsupported compression format.")
                 declared_length = response.getheader("Content-Length", "")
