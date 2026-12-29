@@ -11,6 +11,11 @@ export function readerSkeleton() {
     + line('ske-short') + line('ske-title') + (line() + line() + line('ske-mid')).repeat(4) + '</div></div>');
 }
 
+export function sectionSkeleton() {
+  return status('Loading section…', '<div class="section-placeholder">'
+    + line('ske-title') + (line() + line() + line('ske-mid')).repeat(3) + '</div>');
+}
+
 export function librarySkeleton(view) {
   if (['requests', 'bookmarks', 'highlights', 'account', 'owner'].includes(view)) {
     return status(view === 'requests' ? 'Loading book requests…' : 'Loading your library…', '<div class="skeleton-rows">'

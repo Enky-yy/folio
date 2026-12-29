@@ -3,13 +3,21 @@
 import re
 import sqlite3
 from hashlib import sha256
-from secrets import token_urlsafe
+from secrets import compare_digest, token_urlsafe
 from threading import Lock
 from time import monotonic, time
 
-from flask import abort, g, jsonify, request
+from flask import abort, g, jsonify, redirect, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from google_signin import (
+    CALLBACK_PATH,
+    OAUTH_WINDOW,
+    begin_google,
+    consume_google_attempt,
+    exchange_google_code,
+    google_username,
+)
 from request_inputs import MAX_SQLITE_ID, json_body
 from storage import connect, migrate_owner_library, purge_expired
 
@@ -54,7 +62,7 @@ def clean_username(value):
 
 def account_record(row):
     role = "moderator" if row["role"] == "reader" and row["moderator"] else row["role"]
-    return {"id": row["id"], "username": row["username"], "role": role}
+    return {"id": row["id"], "username": row["username"], "role": role, "has_password": bool(row["has_password"])}
 
 
 def secret_hash(value):
@@ -97,8 +105,30 @@ def require_moderator():
         abort(403, "This action requires moderator access.")
 
 
-def register_auth(app, path, *, secure=False):
+def new_credentials():
+    value = json_body()
+    username = clean_username(value.get("username"))
+    password = value.get("password")
+    if not USERNAME_PATTERN.fullmatch(username):
+        abort(400, "Use 3 to 32 letters, numbers, periods, underscores, or hyphens for the username.")
+    if not valid_password(password):
+        abort(400, f"Choose a password with {MIN_PASSWORD_LENGTH} to 128 characters.")
+    return username, password
+
+
+def insert_reader(db, username, password_hash):
+    result = db.execute(
+        """INSERT OR IGNORE INTO users (username, password_hash, role) VALUES (?, ?, 'reader')""",
+        (username, password_hash),
+    )
+    if not result.rowcount:
+        abort(409, "That username is already taken.")
+    return result.lastrowid
+
+
+def register_auth(app, path, *, secure=False, google=None, signup_enabled=True):
     cookie_name = "__Host-folio_session" if secure else "folio_session"
+    google_cookie = "__Host-folio_google" if google and google.secure else "folio_google"
     sweep_lock = Lock()
     next_sweep = 0
 
@@ -124,13 +154,14 @@ def register_auth(app, path, *, secure=False):
                 app.logger.exception("Folio could not remove expired records.")
             finally:
                 sweep_lock.release()
-        if not request.path.startswith("/api/") or request.endpoint == "login":
+        if not request.path.startswith("/api/") or request.endpoint in {"login", "signup"}:
             return
         g.session_key = session_key(cookie_name)
         if g.session_key:
             with connect(path) as db:
                 g.account = db.execute(
-                    """SELECT u.id, u.username, u.role, u.moderator FROM sessions s JOIN users u ON u.id = s.user_id
+                    """SELECT u.id, u.username, u.role, u.moderator, u.password_hash <> '' AS has_password
+                       FROM sessions s JOIN users u ON u.id = s.user_id
                        WHERE s.token_hash = ? AND s.expires_at > unixepoch() AND u.active = 1""",
                     (g.session_key,),
                 ).fetchone()
@@ -142,13 +173,32 @@ def register_auth(app, path, *, secure=False):
                                httponly=True, samesite="Lax")
         return response
 
+    def issue_session(db, user_id):
+        token = token_urlsafe(32)
+        db.execute("DELETE FROM sessions WHERE token_hash = ?", (session_key(cookie_name),))
+        db.execute("INSERT INTO sessions VALUES (?, ?, unixepoch() + ?)",
+                   (secret_hash(token), user_id, SESSION_LIFETIME))
+        db.execute("UPDATE users SET last_login = unixepoch() WHERE id = ?", (user_id,))
+        return token
+
+    def session_response(response, token):
+        response.set_cookie(cookie_name, token, max_age=SESSION_LIFETIME, path="/",
+                            secure=secure or request.is_secure or bool(google and google.secure),
+                            httponly=True, samesite="Lax")
+        return response
+
+    def google_available():
+        return bool(google and request.host == google.host)
+
     @app.get("/api/session")
     def get_session():
         if g.account is not None:
-            return jsonify(user=account_record(g.account), setup_required=False)
+            return jsonify(user=account_record(g.account), setup_required=False,
+                           signup_enabled=signup_enabled, google_signin=google_available())
         with connect(path) as db:
             owner = db.execute("SELECT 1 FROM users WHERE role = 'owner'").fetchone()
-        return jsonify(user=None, setup_required=owner is None)
+        return jsonify(user=None, setup_required=owner is None,
+                       signup_enabled=bool(owner and signup_enabled), google_signin=bool(owner and google_available()))
 
     @app.post("/api/login")
     def login():
@@ -160,27 +210,102 @@ def register_auth(app, path, *, secure=False):
             abort(401, "The username or password is incorrect.")
         with connect(path) as db:
             reserve_login(db, username)
-            row = db.execute("SELECT id, username, role, moderator, active, password_hash FROM users WHERE username = ?",
-                             (username,)).fetchone()
-        password_hash = row["password_hash"] if row else DUMMY_PASSWORD_HASH
-        if not check_password_hash(password_hash, password) or row is None or not row["active"]:
+            row = db.execute(
+                """SELECT id, username, role, moderator, active, password_hash, password_hash <> '' AS has_password
+                   FROM users WHERE username = ?""", (username,),
+            ).fetchone()
+        password_hash = row["password_hash"] if row and row["has_password"] else DUMMY_PASSWORD_HASH
+        if not check_password_hash(password_hash, password) or row is None or not row["active"] or not row["has_password"]:
             abort(401, "The username or password is incorrect.")
-        token = token_urlsafe(32)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            still_active = db.execute("SELECT 1 FROM users WHERE id = ? AND active = 1 AND password_hash = ?",
-                                      (row["id"], password_hash)).fetchone()
-            if still_active is None:
+            account = db.execute(
+                """SELECT id, username, role, moderator, 1 AS has_password FROM users
+                   WHERE id = ? AND active = 1 AND password_hash = ?""", (row["id"], password_hash),
+            ).fetchone()
+            if account is None:
                 abort(401, "Sign in again to open your Folio library.")
-            db.execute("DELETE FROM sessions WHERE token_hash = ?", (session_key(cookie_name),))
-            db.execute("INSERT INTO sessions VALUES (?, ?, unixepoch() + ?)",
-                       (secret_hash(token), row["id"], SESSION_LIFETIME))
-            db.execute("UPDATE users SET last_login = unixepoch() WHERE id = ?", (row["id"],))
+            token = issue_session(db, account["id"])
             db.execute("DELETE FROM login_limits WHERE key = ?", (f"account:{username}",))
-        response = jsonify(user=account_record(row))
-        response.set_cookie(cookie_name, token, max_age=SESSION_LIFETIME, path="/",
-                            secure=secure or request.is_secure, httponly=True, samesite="Lax")
+        return session_response(jsonify(user=account_record(account)), token)
+
+    @app.post("/api/signup")
+    def signup():
+        if not signup_enabled:
+            abort(403, "Ask the owner to create a Folio account for you.")
+        request.max_content_length = 16 * 1024
+        username, password = new_credentials()
+        with connect(path) as db:
+            if db.execute("SELECT 1 FROM users WHERE role = 'owner'").fetchone() is None:
+                abort(403, "The owner needs to set up Folio before readers can sign up.")
+            reserve_login(db, username)
+        password_hash = generate_password_hash(password)
+        with connect(path) as db:
+            identifier = insert_reader(db, username, password_hash)
+            token = issue_session(db, identifier)
+            db.execute("DELETE FROM login_limits WHERE key = ?", (f"account:{username}",))
+        response = jsonify(user={"id": identifier, "username": username, "role": "reader", "has_password": True})
+        response.status_code = 201
+        return session_response(response, token)
+
+    @app.get("/sign-in/google")
+    def start_google():
+        if not google_available():
+            abort(404)
+        with connect(path) as db:
+            if db.execute("SELECT 1 FROM users WHERE role = 'owner'").fetchone() is None:
+                abort(403)
+            reserve_login(db, f"google:{request.remote_addr}")
+            url, state = begin_google(db, google)
+        response = redirect(url)
+        response.set_cookie(google_cookie, state, max_age=OAUTH_WINDOW, path="/",
+                            secure=google.secure, httponly=True, samesite="Lax")
         return response
+
+    @app.get(CALLBACK_PATH)
+    def finish_google():
+        if not google_available():
+            abort(404)
+
+        def complete(location, token=None):
+            response = redirect(location)
+            response.delete_cookie(google_cookie, path="/", secure=google.secure, httponly=True, samesite="Lax")
+            return session_response(response, token) if token else response
+
+        failure = "/#sign-in/google-error"
+        states, codes = request.args.getlist("state"), request.args.getlist("code")
+        cookie = request.cookies.get(google_cookie, "")
+        if (len(states) != 1 or len(cookie) != 43 or not cookie.isascii() or not states[0].isascii()
+                or not compare_digest(states[0], cookie)):
+            return complete(failure)
+        with connect(path) as db:
+            attempt = consume_google_attempt(db, cookie)
+        if attempt is None or len(codes) != 1 or not 1 <= len(codes[0]) <= 4096:
+            return complete(failure)
+        try:
+            claims = exchange_google_code(google, codes[0], attempt)
+        except (ImportError, ValueError):
+            return complete(failure)
+        subject = claims.get("sub")
+        if not isinstance(subject, str) or not 1 <= len(subject) <= 255 or not subject.isascii():
+            return complete(failure)
+        with connect(path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            account = db.execute(
+                """SELECT u.id, u.active FROM google_accounts a JOIN users u ON u.id = a.user_id
+                   WHERE a.subject = ?""", (subject,),
+            ).fetchone()
+            if account is not None:
+                if not account["active"]:
+                    return complete(failure)
+                identifier = account["id"]
+            else:
+                if not signup_enabled:
+                    return complete(failure)
+                identifier = insert_reader(db, google_username(claims), "")
+                db.execute("INSERT INTO google_accounts (subject, user_id) VALUES (?, ?)", (subject, identifier))
+            token = issue_session(db, identifier)
+        return complete("/#library", token)
 
     @app.post("/api/logout")
     def logout():
@@ -191,6 +316,8 @@ def register_auth(app, path, *, secure=False):
 
     @app.post("/api/account/password")
     def change_password():
+        if not g.account["has_password"]:
+            abort(400, "This account uses Google sign-in.")
         value = json_body()
         current, new = value.get("current"), value.get("password")
         if not password_input(current) or not valid_password(new):
@@ -226,21 +353,10 @@ def register_auth(app, path, *, secure=False):
     @app.post("/api/owner/users")
     def create_reader():
         require_owner()
-        value = json_body()
-        username = clean_username(value.get("username"))
-        password = value.get("password")
-        if not USERNAME_PATTERN.fullmatch(username):
-            abort(400, "Use 3 to 32 letters, numbers, periods, underscores, or hyphens for the username.")
-        if not valid_password(password):
-            abort(400, f"Choose a password with {MIN_PASSWORD_LENGTH} to 128 characters.")
+        username, password = new_credentials()
         password_hash = generate_password_hash(password)
         with connect(path) as db:
-            result = db.execute(
-                """INSERT OR IGNORE INTO users (username, password_hash, role) VALUES (?, ?, 'reader')""",
-                (username, password_hash),
-            )
-            if not result.rowcount:
-                abort(409, "That username is already taken.")
+            insert_reader(db, username, password_hash)
         return jsonify(username=username), 201
 
     @app.patch("/api/owner/users/<int:user_id>")

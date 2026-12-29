@@ -1,20 +1,32 @@
 import { icon, safe } from './ui.js';
 import { appearanceControl } from './appearance.js';
 
-export function loginLayout(setupRequired) {
+export function loginLayout(options = {}, signingUp = false, googleError = false) {
+  const setupRequired = Boolean(options.setup_required);
+  const heading = signingUp ? 'Create an account' : 'Sign in';
+  const alternate = signingUp ? '<a href="#sign-in">Sign in</a>' : '<a href="#sign-up">Create an account</a>';
+  const google = options.google_signin
+    ? '<a href="/sign-in/google" class="secondary google-signin">Continue with Google</a>' : '';
   const setup = '<p class="account-help">Run <code>python app.py --set-owner-password</code> on the server to create the owner account.</p>';
   return '<main class="signin"><div class="signin-frame"><div class="signin-art" aria-hidden="true"></div>'
     + '<section class="signin-card" aria-labelledby="signin-title">'
     + '<div class="signin-brand"><div class="brand"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</div>'
-    + appearanceControl() + '</div><h1 id="signin-title">Sign in</h1>'
-    + (setupRequired ? setup : '<form id="signin-form" class="account-fields">'
+    + appearanceControl() + '</div><h1 id="signin-title">' + heading + '</h1>'
+    + (setupRequired ? setup : '<form id="' + (signingUp ? 'signup-form' : 'signin-form') + '" class="account-fields">'
       + '<label class="form-field">Username<input name="username" required autocomplete="username" maxlength="32" autocapitalize="none"></label>'
-      + '<label class="form-field">Password<input name="password" type="password" required autocomplete="current-password" maxlength="128"></label>'
-      + '<p class="form-error" role="alert" hidden></p><button type="submit" class="primary">Sign in</button></form>')
+      + '<label class="form-field">Password<input name="password" type="password" required maxlength="128"'
+      + (signingUp ? ' minlength="12" autocomplete="new-password"' : ' autocomplete="current-password"') + '></label>'
+      + (signingUp ? '<p class="form-hint">Use at least 12 characters.</p>' : '')
+      + '<p class="form-error" role="alert"' + (googleError ? '>Google sign-in couldn’t be completed. Try again.' : ' hidden>')
+      + '</p><button type="submit" class="primary">' + (signingUp ? 'Sign up' : 'Sign in') + '</button></form>'
+      + google + (options.signup_enabled ? '<p class="signin-alternate">' + alternate + '</p>' : ''))
     + '</section></div></main>';
 }
 
 export function accountContent(user) {
+  if (user.has_password === false) {
+    return '<section class="account-panel"><h2>Google sign-in</h2><p>Signed in as ' + safe(user.username) + '.</p></section>';
+  }
   return '<section class="account-panel"><h2>Change password</h2><p>Signed in as ' + safe(user.username) + '.</p>'
     + '<form id="password-form" class="account-fields">'
     + '<label class="form-field">Current password<input name="current" type="password" required autocomplete="current-password" maxlength="128"></label>'
@@ -42,8 +54,8 @@ export function ownerContent(overview) {
     + '<p class="form-error" role="alert" hidden></p><button type="submit" class="secondary">Save password</button>'
     + '</form></details></article>').join('');
   return '<div class="owner-overview"><div class="overview-stat"><strong>' + overview.shared_count
-    + '</strong><span>Shared documents</span></div><div class="overview-stat"><strong>' + overview.temporary_count
-    + '</strong><span>Active temporary documents</span></div></div>'
+    + '</strong><span>Shared documents</span></div><div class="overview-stat"><strong>' + overview.readers.length
+    + '</strong><span>Reader accounts</span></div></div>'
     + '<div class="owner-columns"><section class="account-panel"><h2>Create reader account</h2>'
     + '<form id="new-reader-form" class="account-fields">'
     + '<label class="form-field">Username<input name="username" required minlength="3" maxlength="32" autocapitalize="none" autocomplete="off"></label>'

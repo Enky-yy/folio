@@ -3,8 +3,10 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from io import RawIOBase
 from uuid import uuid4
 
+from documents import MAX_BYTES, epub_section, pdf_section
 from samples import SAMPLES
 
 PERSONAL_LIFETIME = 12 * 60 * 60
@@ -13,6 +15,32 @@ DOCUMENT_VISIBLE = """(d.shared = 1 OR (d.owner_id = ? AND ?))
 DOCUMENT_FIELDS = """d.id, d.title, d.author, d.kind, d.source, d.cover, d.section_count,
                      d.added_at, d.shared, d.expires_at, p.read_at, p.position,
                      coalesce(p.progress, 0) AS progress"""
+
+
+class BlobReader(RawIOBase):
+    """Expose an SQLite BLOB as a seekable document stream."""
+
+    def __init__(self, blob):
+        self.blob = blob
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.blob.tell()
+
+    def seek(self, offset, whence=0):
+        self.blob.seek(offset, whence)
+        return self.tell()
+
+    def readinto(self, buffer):
+        view = memoryview(buffer).cast("B")
+        data = self.blob.read(len(view))
+        view[:len(data)] = data
+        return len(data)
 
 
 @contextmanager
@@ -31,7 +59,7 @@ def connect(path, *, timeout=10):
 
 def write_document(db, document, *, owner_id=None, shared=False):
     identifier = document.get("id") or uuid4().hex
-    sections = document["sections"]
+    page_count = document.get("page_count")
     binary = document["binary"]
     cursor = db.execute(
         """INSERT INTO documents (id, title, author, kind, source, cover, sections,
@@ -39,18 +67,28 @@ def write_document(db, document, *, owner_id=None, shared=False):
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                    CASE WHEN ? = 0 THEN unixepoch() + ? END)""",
         (identifier, document["title"], document["author"], document["kind"], document["source"],
-         document.get("cover", ""), json.dumps(sections, ensure_ascii=False), len(sections),
+         document.get("cover", ""), "[]", page_count or 0,
          owner_id, shared, shared, PERSONAL_LIFETIME),
     )
     if binary is not None:
         rowid = cursor.lastrowid
         db.execute("UPDATE documents SET binary = zeroblob(?) WHERE rowid = ?", (len(binary), rowid))
-        # Keep large imports from copying the entire PDF again during the SQLite write.
+        # Write original files without another full-size copy inside SQLite.
         with db.blobopen("documents", "binary", rowid) as target:
             data = memoryview(binary)
             chunk_size = 1024 * 1024
             for offset in range(0, len(data), chunk_size):
                 target.write(data[offset:offset + chunk_size])
+    if page_count is None:
+        inserted = db.executemany(
+            """INSERT INTO document_sections (document_id, section_index, title, blocks, entry, file_limit)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ((identifier, index, section["title"],
+              json.dumps(section["blocks"], ensure_ascii=False) if "blocks" in section else None,
+              section.get("entry"), document.get("file_limit", MAX_BYTES))
+             for index, section in enumerate(document["sections"])),
+        ).rowcount
+        db.execute("UPDATE documents SET section_count = ? WHERE id = ?", (inserted, identifier))
     return identifier
 
 
@@ -70,6 +108,12 @@ def initialize(path):
                 expires_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+            CREATE TABLE IF NOT EXISTS google_accounts (
+                subject TEXT PRIMARY KEY, user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS google_attempts (
+                state_hash TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, expires_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS login_limits (
                 key TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires_at INTEGER NOT NULL
             );
@@ -80,6 +124,12 @@ def initialize(path):
                 added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, read_at TEXT,
                 position TEXT, progress INTEGER NOT NULL DEFAULT 0,
                 position_session TEXT, position_sequence INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS document_sections (
+                document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                section_index INTEGER NOT NULL, title TEXT NOT NULL,
+                blocks TEXT, entry TEXT, file_limit INTEGER NOT NULL,
+                PRIMARY KEY (document_id, section_index)
             );
             CREATE TABLE IF NOT EXISTS marks (
                 id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -144,18 +194,58 @@ def purge_expired(db):
     db.execute("DELETE FROM documents WHERE expires_at <= unixepoch()")
     db.execute("DELETE FROM sessions WHERE expires_at <= unixepoch()")
     db.execute("DELETE FROM login_limits WHERE expires_at <= unixepoch()")
+    db.execute("DELETE FROM google_attempts WHERE expires_at <= unixepoch()")
 
 
 def document_access(account):
     return account["id"], account["role"] == "owner"
 
 
-def read_documents(db, account, identifier=None, include_sections=False):
-    fields = DOCUMENT_FIELDS + (", d.sections" if include_sections else "")
-    query = f"""SELECT {fields} FROM documents d
+def read_documents(db, account, identifier=None):
+    query = f"""SELECT {DOCUMENT_FIELDS} FROM documents d
                 LEFT JOIN reading_state p ON p.document_id = d.id AND p.user_id = ?
                 WHERE {DOCUMENT_VISIBLE}"""
     params = (account["id"], *document_access(account))
     if identifier is not None:
         return db.execute(query + " AND d.id = ?", (*params, identifier)).fetchone()
     return db.execute(query + " ORDER BY d.added_at DESC, d.rowid ASC", params).fetchall()
+
+
+def section_outline(db, identifier):
+    titles = [row[0] for row in db.execute(
+        "SELECT title FROM document_sections WHERE document_id = ? ORDER BY section_index", (identifier,),
+    )]
+    if titles:
+        return titles
+    # Older documents keep their original sections so existing annotations retain their offsets.
+    return [row[0] for row in db.execute(
+        """SELECT json_extract(part.value, '$.title') FROM documents d, json_each(d.sections) AS part
+           WHERE d.id = ? ORDER BY part.key""",
+        (identifier,),
+    )]
+
+
+def read_section(db, identifier, index):
+    stored = db.execute(
+        """SELECT s.title, s.blocks, s.entry, s.file_limit, d.rowid AS blob_id
+           FROM document_sections s JOIN documents d ON d.id = s.document_id
+           WHERE s.document_id = ? AND s.section_index = ?""", (identifier, index),
+    ).fetchone()
+    if stored is not None:
+        if stored["entry"] is None:
+            return {"title": stored["title"], "blocks": json.loads(stored["blocks"])}
+        with db.blobopen("documents", "binary", stored["blob_id"], readonly=True) as blob:
+            return epub_section(BlobReader(blob), stored["entry"], stored["title"], stored["file_limit"])
+
+    document = db.execute(
+        """SELECT rowid, kind, json_extract(sections, ?) AS legacy FROM documents
+           WHERE id = ? AND section_count > ?""", (f"$[{index}]", identifier, index),
+    ).fetchone()
+    if document is None:
+        return None
+    if document["legacy"] is not None:
+        return json.loads(document["legacy"])
+    if document["kind"] == "pdf":
+        with db.blobopen("documents", "binary", document["rowid"], readonly=True) as blob:
+            return pdf_section(BlobReader(blob), index)
+    return None

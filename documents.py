@@ -1,4 +1,4 @@
-"""Import documents as inert text and, for PDFs, a fixed-layout source."""
+"""Import and read document sections and fixed-layout PDF pages."""
 
 import http.client
 import io
@@ -10,7 +10,9 @@ import ssl
 import threading
 import time
 import zipfile
+import zlib
 from contextlib import closing
+from itertools import chain
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
@@ -22,7 +24,7 @@ from markdown import markdown
 
 MIB = 1024 * 1024
 MAX_BYTES = 25 * MIB
-MAX_TEXT = 2_000_000
+READING_CHUNK_CHARS = 48_000
 MARKDOWN_SUFFIXES = {".md", ".markdown"}
 DOCUMENT_SUFFIXES = {".pdf", ".epub", ".txt", ".html", ".htm", ".xhtml"} | MARKDOWN_SUFFIXES
 PDF_LOCK = threading.Lock()
@@ -164,24 +166,56 @@ def section(title, blocks):
     return {"title": title, "blocks": blocks}
 
 
+def split_block(kind, text):
+    start = 0
+    while len(text) - start > 2800:
+        end = text.rfind(" ", start + 1500, start + 2800)
+        if end == -1:
+            end = start + 2800
+        yield block(kind, text[start:end])
+        start = end
+        if kind != "code":
+            while start < len(text) and text[start].isspace():
+                start += 1
+    if start < len(text):
+        yield block(kind, text[start:])
+
+
 def text_blocks(text, pdf=False):
-    paragraphs = re.split(r"\n[ \t]*\n+", text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     if pdf:
-        paragraphs = [part for para in paragraphs for part in re.findall(
-            r"(?:[^\n]*\n){1,6}|[^\n]+", para
-        )]
-    # Split long unbroken paragraphs so reading anchors stay useful when zooming.
-    result = []
-    for para in paragraphs:
-        remaining = clean(para)
-        while len(remaining) > 2800:
-            end = remaining.rfind(" ", 1500, 2800)
-            end = 2800 if end == -1 else end
-            result.append(block("p", remaining[:end]))
-            remaining = remaining[end:].lstrip()
-        if remaining:
-            result.append(block("p", remaining))
-    return result
+        for para in re.split(r"\n[ \t]*\n+", text):
+            for part in re.finditer(r"(?:[^\n]*\n){1,6}|[^\n]+", para):
+                yield from split_block("p", clean(part.group()))
+    else:
+        start = 0
+        for gap in re.finditer(r"\n[ \t]*\n+", text):
+            yield from split_block("p", clean(text[start:gap.start()]))
+            start = gap.end()
+        yield from split_block("p", clean(text[start:]))
+
+
+def reading_chunks(title, blocks, *, headings=False):
+    active_title = title
+    active = []
+    size = 0
+    number = 1
+    for item in blocks:
+        if headings and item["kind"] == "h" and len(active) >= 3:
+            yield section(active_title, active)
+            active_title, active, size = item["text"][:180], [], 0
+            continue
+        length = len(item["text"])
+        if active and (size + length > READING_CHUNK_CHARS or len(active) == 48):
+            yield section(active_title, active)
+            number += 1
+            if not headings:
+                active_title = f"Section {number}"
+            active, size = [], 0
+        active.append(item)
+        size += length
+    if active:
+        yield section(active_title, active)
 
 
 def title_from_name(name):
@@ -192,19 +226,22 @@ def title_from_name(name):
 def html_blocks(root):
     supported = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre",
                  "figcaption", "dt", "dd", "tr"}
-    blocks = []
-    for node in root.find_all(supported):
+    found = False
+    for node in root.descendants:
+        if node.name not in supported:
+            continue
         if any(parent.name in supported for parent in node.parents if parent is not root):
             continue
         text = node.get_text(" ", strip=True)
-        if node.name == "pre" and text:
-            blocks.append(block("code", node.get_text().strip()))
-        elif text:
-            kind = "h" if node.name.startswith("h") else {
-                "li": "li", "blockquote": "quote"
-            }.get(node.name, "p")
-            blocks.append(block(kind, clean(text)))
-    return blocks or text_blocks(root.get_text("\n\n", strip=True))
+        if not text:
+            continue
+        found = True
+        kind = "h" if node.name.startswith("h") else {
+            "li": "li", "blockquote": "quote", "pre": "code",
+        }.get(node.name, "p")
+        yield from split_block(kind, node.get_text().strip() if kind == "code" else clean(text))
+    if not found:
+        yield from text_blocks(root.get_text("\n\n", strip=True))
 
 
 def html_document(data, name, charset=None):
@@ -224,83 +261,120 @@ def html_document(data, name, charset=None):
     title = clean(title)[:180] or title_from_name(name)
     if heading is not None and clean(heading.get_text(" ", strip=True)) == title:
         heading.decompose()
-    sections = []
-    active_title = title
-    active = []
-    for item in html_blocks(root):
-        if item["kind"] == "h" and len(active) >= 3 and len(sections) < 79:
-            sections.append(section(active_title, active))
-            active_title, active = item["text"][:180], []
-        else:
-            active.append(item)
-    if active:
-        sections.append(section(active_title, active))
     author = author_tag.get("content", "") if author_tag else ""
-    return title, clean(author)[:120], sections
+    return title, clean(author)[:120], reading_chunks(title, html_blocks(root), headings=True)
 
 
-def epub_document(data, name):
+EPUB_ERRORS = (zipfile.BadZipFile, ElementTree.ParseError, DefusedXmlException,
+               StopIteration, KeyError, RuntimeError, zlib.error)
+
+
+def epub_path(base, href):
+    return posixpath.normpath(posixpath.join(posixpath.dirname(base), unquote(urlsplit(href).path)))
+
+
+def epub_titles(book, package_path, manifest, spine, max_bytes):
+    nav = next((item for item in manifest.values() if "nav" in item.get("properties", "").split()), None)
+    try:
+        if nav is not None:
+            path = epub_path(package_path, nav.attrib["href"])
+            soup = BeautifulSoup(read_epub_entry(book, path, max_bytes), "html.parser")
+            toc = soup.find("nav", attrs={"epub:type": "toc"}) or soup.find("nav")
+            return {epub_path(path, link["href"]): clean(link.get_text(" "))[:180]
+                    for link in toc.find_all("a", href=True)} if toc else {}
+        ncx = manifest.get(spine.get("toc"))
+        if ncx is not None:
+            path = epub_path(package_path, ncx.attrib["href"])
+            toc = ElementTree.fromstring(read_epub_entry(book, path, max_bytes))
+            return {epub_path(path, content.attrib["src"]): clean(item.findtext("{*}navLabel/{*}text", ""))[:180]
+                    for item in toc.findall(".//{*}navPoint")
+                    if (content := item.find("{*}content")) is not None and content.get("src")}
+    except (*EPUB_ERRORS, ValueError):
+        pass  # An optional table of contents should not prevent reading the spine.
+    return {}
+
+
+def epub_document(data, name, max_bytes):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as book:
-            toc = ElementTree.fromstring(read_epub_entry(book, "META-INF/container.xml"))
+            toc = ElementTree.fromstring(read_epub_entry(book, "META-INF/container.xml", max_bytes))
             rootfile = next(node for node in toc.iter() if node.tag.split("}")[-1] == "rootfile")
             package_path = rootfile.attrib["full-path"]
-            package = ElementTree.fromstring(read_epub_entry(book, package_path))
-            manifest = {node.attrib["id"]: node.attrib["href"] for node in package.findall(".//{*}manifest/{*}item")}
+            package = ElementTree.fromstring(read_epub_entry(book, package_path, max_bytes))
+            manifest = {node.attrib["id"]: node for node in package.findall(".//{*}manifest/{*}item")}
             title = clean(package.findtext(".//{*}metadata/{*}title", "")) or title_from_name(name)
             author = clean(package.findtext(".//{*}metadata/{*}creator", ""))
             sections = []
-            expanded = 0
-            for chapter in package.findall(".//{*}spine/{*}itemref"):
-                href = manifest.get(chapter.get("idref"))
+            spine = package.find(".//{*}spine")
+            if spine is None:
+                raise ImportError("No readable chapters were found in this EPUB.")
+            titles = epub_titles(book, package_path, manifest, spine, max_bytes)
+            for chapter in spine.findall("{*}itemref"):
+                entry = manifest.get(chapter.get("idref"))
+                href = entry.get("href") if entry is not None else None
                 if not href:
                     continue
-                path = posixpath.normpath(posixpath.join(
-                    posixpath.dirname(package_path), unquote(urlsplit(href).path)
-                ))
-                source = read_epub_entry(book, path)
-                expanded += len(source)
-                if expanded > 16 * 1024 * 1024 or len(sections) >= 800:
-                    raise ImportError("This EPUB is too large to open.")
-                soup = BeautifulSoup(source, "html.parser")
-                for node in soup.select("script, style, nav, template, svg"):
-                    node.decompose()
-                root = soup.body or soup
-                heading = root.find(["h1", "h2", "h3"])
-                heading_text = clean(heading.get_text(" ", strip=True))[:180] if heading else ""
-                if heading:
-                    heading.decompose()
-                blocks = html_blocks(root)
-                if blocks:
-                    sections.append(section(heading_text or f"Section {len(sections) + 1}", blocks))
+                path = epub_path(package_path, href)
+                epub_entry_info(book, path, max_bytes)
+                sections.append({"title": titles.get(path) or f"Chapter {len(sections) + 1}", "entry": path})
             return title[:180], author[:120], sections
-    except (zipfile.BadZipFile, ElementTree.ParseError, DefusedXmlException,
-            StopIteration, KeyError, RuntimeError, NotImplementedError) as exc:
+    except EPUB_ERRORS as exc:
         raise ImportError("Could not open this EPUB. Try an unencrypted EPUB file.") from exc
 
 
-def read_epub_entry(book, path):
+def epub_entry_info(book, path, max_bytes):
     info = book.getinfo(path)
-    if info.file_size > 4 * 1024 * 1024:
-        raise ImportError("A section in this EPUB is too large to open.")
-    return book.read(info)
+    if info.flag_bits & 1:
+        raise ImportError("Choose an unencrypted EPUB file.")
+    if info.file_size > max_bytes:
+        raise ImportError(f"A file inside the EPUB exceeds the {max_bytes // MIB} MB file-size limit.")
+    return info
+
+
+def read_epub_entry(book, path, max_bytes):
+    with book.open(epub_entry_info(book, path, max_bytes)) as entry:
+        data = entry.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ImportError(f"A file inside the EPUB exceeds the {max_bytes // MIB} MB file-size limit.")
+    return data
+
+
+def epub_section(data, entry, title, max_bytes):
+    try:
+        with zipfile.ZipFile(data) as book:
+            source = read_epub_entry(book, entry, max_bytes)
+    except EPUB_ERRORS as exc:
+        raise ImportError("This EPUB chapter could not be opened.") from exc
+    soup = BeautifulSoup(source, "html.parser")
+    for node in soup.select("script, style, nav, template, svg"):
+        node.decompose()
+    root = soup.body or soup
+    heading = root.find(["h1", "h2", "h3"])
+    if heading:
+        title = clean(heading.get_text(" ", strip=True))[:180] or title
+        heading.decompose()
+    return section(title, list(html_blocks(root)))
 
 
 def pdf_document(data, name):
     try:
         with PDF_LOCK, pdfium.PdfDocument(data) as document:
-            if len(document) > 800:
-                raise ImportError("This PDF exceeds the 800-page limit.")
             meta = document.get_metadata_dict(skip_empty=True)
             title = clean(meta.get("Title", ""))[:180] or title_from_name(name)
             author = clean(meta.get("Author", ""))[:120]
-            pages = []
-            for index in range(len(document)):
-                with closing(document[index]) as page, closing(page.get_textpage()) as textpage:
-                    pages.append(section(f"Page {index + 1}", text_blocks(textpage.get_text_bounded(), pdf=True)))
-            return title, author, pages
+            return title, author, len(document)
     except pdfium.PdfiumError as exc:
         raise ImportError("Could not open this PDF. Try an unencrypted PDF file.") from exc
+
+
+def pdf_section(data, index):
+    try:
+        with PDF_LOCK, pdfium.PdfDocument(data) as document, closing(document[index]) as page, \
+                closing(page.get_textpage()) as textpage:
+            blocks = list(text_blocks(textpage.get_text_bounded(), pdf=True))
+    except pdfium.PdfiumError as exc:
+        raise ImportError("This PDF page text could not be opened.") from exc
+    return section(f"Page {index + 1}", blocks)
 
 
 def pdf_image(data, index):
@@ -321,12 +395,14 @@ def import_document(data, name, mime="", charset=None, source="", *, max_bytes=M
         raise ImportError(f"This document exceeds the {max_bytes // MIB} MB limit.")
     name = name or "document"
     suffix = PurePosixPath(unquote(name)).suffix.lower()
+    page_count = None
     if b"%PDF-" in data[:1024] or mime == "application/pdf" or suffix == ".pdf":
         kind = "pdf"
-        title, author, sections = pdf_document(data, name)
+        title, author, page_count = pdf_document(data, name)
+        sections = ()
     elif data.startswith(b"PK") or mime == "application/epub+zip" or suffix == ".epub":
         kind = "epub"
-        title, author, sections = epub_document(data, name)
+        title, author, sections = epub_document(data, name, max_bytes)
     elif suffix in MARKDOWN_SUFFIXES or mime == "text/markdown":
         kind = "markdown"
         try:
@@ -347,16 +423,19 @@ def import_document(data, name, mime="", charset=None, source="", *, max_bytes=M
         if "\x00" in decoded:
             raise ImportError("This file does not contain plain text.")
         title, author = title_from_name(name), ""
-        blocks = text_blocks(decoded)
-        sections = [section(title if i == 0 else f"Section {i // 16 + 1}", blocks[i:i + 16])
-                    for i in range(0, len(blocks), 16)]
+        sections = reading_chunks(title, text_blocks(decoded))
     else:
         raise ImportError("Use a PDF, EPUB, Markdown, TXT or HTML file, or a public article link.")
-    if not sections:
-        raise ImportError("No readable content was found in this document.")
-    if sum(len(item["text"]) for sec in sections for item in sec["blocks"]) > MAX_TEXT:
-        raise ImportError("This document contains too much text to import.")
+    if page_count is None:
+        items = iter(sections)
+        first = next(items, None)
+        if first is None:
+            raise ImportError("No readable content was found in this document.")
+        sections = chain((first,), items)
+    elif not page_count:
+        raise ImportError("No readable pages were found in this PDF.")
     return {
         "title": title, "author": author, "kind": kind, "source": source,
-        "sections": sections, "binary": data if kind == "pdf" else None,
+        "sections": sections, "page_count": page_count, "file_limit": max_bytes,
+        "binary": data if kind in {"pdf", "epub"} else None,
     }

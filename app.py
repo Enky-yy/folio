@@ -1,4 +1,4 @@
-"""Folio's personal library server."""
+"""Folio's shared library server."""
 
 import argparse
 import json
@@ -43,18 +43,23 @@ from github import (
     is_github_download,
     repository_files,
 )
+from google_signin import google_configuration
 from request_inputs import MAX_SQLITE_ID, json_body, query_args
 from storage import (
     DOCUMENT_VISIBLE,
+    BlobReader,
     connect,
     document_access,
     initialize,
     read_documents,
+    read_section,
+    section_outline,
     write_document,
 )
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {"yellow", "green", "pink", "lilac"}
+READER_BLOCKS = 32
 
 
 def document_record(row):
@@ -63,8 +68,6 @@ def document_record(row):
     result["shared"] = bool(result["shared"])
     if result["shared"] and g.account["role"] != "owner":
         result["source"] = ""
-    if "sections" in result:
-        result["sections"] = json.loads(result["sections"])
     return result
 
 
@@ -76,21 +79,20 @@ def mark_record(row):
     return result
 
 
-def document_row(db, identifier, include_sections=False):
-    row = read_documents(db, g.account, identifier, include_sections)
+def document_row(db, identifier):
+    row = read_documents(db, g.account, identifier)
     if row is None:
         abort(404, "This document is unavailable or has expired.")
     return row
 
 
-def anchor(value, sections):
+def section_anchor(value, section, blocks):
     if not isinstance(value, dict):
         abort(400, "This reading location could not be saved.")
     sec, index, offset = (value.get(key) for key in ("section", "block", "offset"))
-    if (type(sec) is not int or not 0 <= sec < len(sections)
+    if (type(sec) is not int or sec != section
             or type(index) is not int or type(offset) is not int):
         abort(400, "This reading location could not be saved.")
-    blocks = sections[sec]["blocks"]
     if not blocks and (index == 0 and offset == 0):
         return {"section": sec, "block": 0, "offset": 0}
     if not 0 <= index < len(blocks) or offset < 0:
@@ -101,13 +103,34 @@ def anchor(value, sections):
     return {"section": sec, "block": index, "offset": offset}
 
 
-def selection_text(start, end, sections):
+def read_anchor(db, value, document, *, include_text=True):
+    index = value.get("section") if isinstance(value, dict) else None
+    if type(index) is not int or not 0 <= index < document["section_count"]:
+        abort(400, "This reading location could not be saved.")
+    if not include_text and value.get("block") == 0 and value.get("offset") == 0:
+        return section_anchor(value, index, []), None
+    section = read_section(db, document["id"], index)
+    if section is None:
+        abort(404, "This section is unavailable.")
+    return section_anchor(value, index, section["blocks"]), section
+
+
+def reading_window(section, block=0):
+    start = block // READER_BLOCKS * READER_BLOCKS
+    count = len(section["blocks"])
+    if block >= max(1, count):
+        abort(404, "This part of the section is unavailable.")
+    return {"title": section["title"], "blocks": section["blocks"][start:start + READER_BLOCKS],
+            "block_start": start, "block_count": count}
+
+
+def selection_text(start, end, blocks):
     if (start["section"] != end["section"]
             or (start["block"], start["offset"]) >= (end["block"], end["offset"])):
         abort(400, "Select some text within one section.")
     selected = []
     for index in range(start["block"], end["block"] + 1):
-        content = sections[start["section"]]["blocks"][index]["text"].encode("utf-16-le")
+        content = blocks[index]["text"].encode("utf-16-le")
         left = start["offset"] * 2 if index == start["block"] else 0
         right = end["offset"] * 2 if index == end["block"] else len(content)
         selected.append(content[left:right].decode("utf-16-le", errors="replace"))
@@ -131,6 +154,8 @@ def create_app(database=None, allowed_hosts=()):
     render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
     password = os.environ.get("FOLIO_PASSWORD")
     github_token = os.environ.get("FOLIO_GITHUB_TOKEN", "").strip()
+    signup_enabled = os.environ.get("FOLIO_ALLOW_SIGNUP", "1").strip().lower() not in {"0", "false", "no"}
+    google = google_configuration(render_host)
     extra_hosts = {host.strip() for host in os.environ.get("FOLIO_ALLOWED_HOSTS", "").split(",") if host.strip()}
     if render_host:
         extra_hosts.add(render_host)
@@ -143,7 +168,8 @@ def create_app(database=None, allowed_hosts=()):
         TRUSTED_HOSTS=list(trusted_hosts().union(allowed_hosts, extra_hosts)),
     )
 
-    register_auth(app, path, secure=bool(render_host))
+    register_auth(app, path, secure=bool(render_host or (google and google.secure)),
+                  google=google, signup_enabled=signup_enabled)
     register_book_requests(app, path)
 
     @app.after_request
@@ -153,7 +179,7 @@ def create_app(database=None, allowed_hosts=()):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
-        if request.path.startswith("/api/") or request.endpoint == "health":
+        if request.path.startswith("/api/") or request.path.startswith("/sign-in/") or request.endpoint == "health":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -198,19 +224,14 @@ def create_app(database=None, allowed_hosts=()):
     @app.post("/api/import")
     def add_document():
         arguments = query_args("scope", "book_request")
-        scope = arguments.get("scope", "personal")
-        if scope not in {"personal", "shared"}:
-            abort(400, "Choose your personal library or the shared library.")
-        shared = scope == "shared"
         user = g.account
-        if shared:
-            require_moderator()
-        else:
-            require_owner()
+        require_moderator()
+        if arguments.get("scope") != "shared":
+            abort(400, "Choose the shared library explicitly to publish a document.")
         book_request_id = None
         if "book_request" in arguments:
             value = arguments["book_request"]
-            if not shared or len(value) > 19 or not value.isascii() or not value.isdecimal():
+            if len(value) > 19 or not value.isascii() or not value.isdecimal():
                 abort(400, "Choose a valid request to publish to the shared library.")
             book_request_id = int(value)
             if not 1 <= book_request_id <= MAX_SQLITE_ID:
@@ -224,8 +245,8 @@ def create_app(database=None, allowed_hosts=()):
             url, repository = github_target(url.strip())
             token = github_token if user["role"] == "owner" else ""
             if repository:
-                return jsonify(repository_files(repository, token, max_bytes=GITHUB_MAX_BYTES if shared else MAX_BYTES))
-            download_options = GITHUB_DOWNLOAD_OPTIONS if shared and is_github_download(url) else {}
+                return jsonify(repository_files(repository, token, max_bytes=GITHUB_MAX_BYTES))
+            download_options = GITHUB_DOWNLOAD_OPTIONS if is_github_download(url) else {}
             max_bytes = download_options.get("max_bytes", MAX_BYTES)
             try:
                 download = fetch_document(url, **download_options)
@@ -244,7 +265,7 @@ def create_app(database=None, allowed_hosts=()):
             document = import_document(upload.stream.read(MAX_BYTES + 1), upload.filename, upload.mimetype)
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            if shared and user["role"] != "owner":
+            if user["role"] != "owner":
                 publisher = db.execute("SELECT role, moderator FROM users WHERE id = ? AND active = 1",
                                        (user["id"],)).fetchone()
                 if publisher is None or not can_moderate(publisher):
@@ -252,40 +273,78 @@ def create_app(database=None, allowed_hosts=()):
             existing = None
             if document["source"]:
                 existing = db.execute(
-                    """SELECT id FROM documents WHERE source = ? AND shared = ?
-                       AND (shared = 1 OR owner_id = ?) AND (expires_at IS NULL OR expires_at > unixepoch())""",
-                    (document["source"], shared, user["id"]),
+                    "SELECT id FROM documents WHERE source = ? AND shared = 1",
+                    (document["source"],),
                 ).fetchone()
-            identifier = existing["id"] if existing else write_document(db, document, owner_id=user["id"], shared=shared)
+            identifier = existing["id"] if existing else write_document(db, document, owner_id=user["id"], shared=True)
             if book_request_id is not None:
                 publish_request(db, book_request_id, identifier)
         if existing:
             return jsonify(id=identifier, existing=True)
         return jsonify(id=identifier), 201
 
+    def document_marks(db, identifier):
+        rows = db.execute(
+            "SELECT * FROM marks WHERE document_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC",
+            (identifier, g.account["id"]),
+        ).fetchall()
+        return [mark_record(row) for row in rows]
+
     @app.get("/api/documents/<identifier>")
-    def get_document(identifier):
+    @app.get("/api/documents/<identifier>/reader")
+    def get_reader(identifier):
+        arguments = query_args("mark", "view")
+        mark_id = arguments.get("mark")
+        view = arguments.get("view", "original")
+        if view not in {"original", "text"}:
+            abort(400, "Choose Original or Text view.")
         with connect(path) as db:
-            document = document_record(document_row(db, identifier, include_sections=True))
-            rows = db.execute(
-                "SELECT * FROM marks WHERE document_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC",
-                (identifier, g.account["id"]),
-            ).fetchall()
-        return jsonify(document=document, marks=[mark_record(row) for row in rows])
+            db.execute("BEGIN")
+            document = document_record(document_row(db, identifier))
+            marks = document_marks(db, identifier)
+            target = next((mark for mark in marks if mark["id"] == mark_id), None)
+            position = target["start"] if target else document["position"]
+            index = position["section"] if position else 0
+            document["outline"] = [] if document["kind"] == "pdf" else section_outline(db, identifier)
+            document["chunk_blocks"] = READER_BLOCKS
+            start_section = None
+            if (document["kind"] != "pdf" or view == "text" or (target and target["kind"] == "highlight")
+                    or (position and (position["block"] or position["offset"]))):
+                section = read_section(db, identifier, index)
+                if section is None:
+                    abort(404, "This section is unavailable.")
+                start_section = {"index": index, **reading_window(section, position["block"] if position else 0)}
+        return jsonify(document=document, marks=marks, start_section=start_section)
+
+    @app.get("/api/documents/<identifier>/sections/<int:index>")
+    def get_document_section(identifier, index):
+        value = query_args("block").get("block", "0")
+        if len(value) > 19 or not value.isascii() or not value.isdecimal() or int(value) > MAX_SQLITE_ID:
+            abort(400, "Choose a valid reading position.")
+        with connect(path) as db:
+            db.execute("BEGIN")
+            document = document_row(db, identifier)
+            section = read_section(db, identifier, index) if index < document["section_count"] else None
+        if section is None:
+            abort(404, "This section is unavailable.")
+        return jsonify(reading_window(section, int(value)))
 
     @app.get("/api/documents/<identifier>/page/<int:index>")
     def render_page(identifier, index):
         if index > MAX_SQLITE_ID:
             abort(404, "That PDF page is unavailable or has expired.")
         with connect(path) as db:
+            db.execute("BEGIN")
             row = db.execute(
-                f"""SELECT d.binary FROM documents d WHERE d.id = ? AND d.kind = 'pdf'
-                    AND d.section_count > ? AND {DOCUMENT_VISIBLE}""",
+                f"""SELECT d.rowid FROM documents d WHERE d.id = ? AND d.kind = 'pdf'
+                    AND d.binary IS NOT NULL AND d.section_count > ? AND {DOCUMENT_VISIBLE}""",
                 (identifier, index, *document_access(g.account)),
             ).fetchone()
-        if row is None or row["binary"] is None:
-            abort(404, "That PDF page is unavailable or has expired.")
-        return send_file(pdf_image(row["binary"], index), mimetype="image/png")
+            if row is None:
+                abort(404, "That PDF page is unavailable or has expired.")
+            with db.blobopen("documents", "binary", row[0], readonly=True) as blob:
+                image = pdf_image(BlobReader(blob), index)
+        return send_file(image, mimetype="image/png")
 
     @app.patch("/api/documents/<identifier>/position")
     def update_position(identifier):
@@ -297,8 +356,8 @@ def create_app(database=None, allowed_hosts=()):
             abort(400, "This reading location could not be saved.")
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            document = document_row(db, identifier, include_sections=True)
-            position = anchor(value.get("position"), json.loads(document["sections"]))
+            document = document_row(db, identifier)
+            position, _ = read_anchor(db, value.get("position"), document, include_text=False)
             db.execute(
                 """INSERT INTO reading_state (user_id, document_id, position, progress, read_at,
                                                position_session, position_sequence)
@@ -321,21 +380,20 @@ def create_app(database=None, allowed_hosts=()):
             abort(400, "Choose a bookmark or highlight.")
         with connect(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            document = document_row(db, identifier, include_sections=True)
-            sections = json.loads(document["sections"])
-            start = anchor(value.get("start"), sections)
+            document = document_row(db, identifier)
+            start, section = read_anchor(db, value.get("start"), document)
+            blocks = section["blocks"]
             if kind == "highlight":
-                end = anchor(value.get("end"), sections)
+                end = section_anchor(value.get("end"), start["section"], blocks)
                 color = value.get("color")
                 if not isinstance(color, str) or color not in COLORS:
                     abort(400, "Choose a highlight color.")
-                quote = selection_text(start, end, sections)
+                quote = selection_text(start, end, blocks)
                 if not 0 < len(quote) <= 4000:
                     abort(400, "Select between 1 and 4,000 characters to highlight.")
             else:
                 end, color = None, None
-                sec = sections[start["section"]]
-                quote = sec["blocks"][start["block"]]["text"][:180] if sec["blocks"] else sec["title"]
+                quote = blocks[start["block"]]["text"][:180] if blocks else section["title"]
             mark_id = uuid4().hex
             db.execute(
                 """INSERT INTO marks (id, document_id, kind, start, end, quote, color, user_id)
@@ -370,7 +428,7 @@ def create_app(database=None, allowed_hosts=()):
 
 
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description="Run your personal Folio library.")
+    cli = argparse.ArgumentParser(description="Run your Folio library.")
     cli.add_argument("--host", default="127.0.0.1")
     cli.add_argument("--port", default=8000, type=int)
     cli.add_argument("--allow-host", action="append", default=[], help="Additional hostname or IP for this server.")

@@ -38,7 +38,7 @@ export function safe(value) {
 export const kinds = { sample: 'Sample', pdf: 'PDF', epub: 'EPUB', web: 'Article', text: 'Text', markdown: 'Markdown' };
 export const colors = ['yellow', 'green', 'pink', 'lilac'];
 
-export async function api(path, { method = 'GET', body, keepalive = false } = {}) {
+export async function api(path, { method = 'GET', body, keepalive = false, signal } = {}) {
   const headers = {};
   if (method !== 'GET') headers['X-Folio-Request'] = '1';
   if (body && !(body instanceof FormData)) {
@@ -47,8 +47,9 @@ export async function api(path, { method = 'GET', body, keepalive = false } = {}
   }
   let response;
   try {
-    response = await fetch('/api' + path, { method, headers, body, keepalive });
-  } catch {
+    response = await fetch('/api' + path, { method, headers, body, keepalive, signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
     throw new Error('Could not connect to Folio. Check your connection and try again.');
   }
   if (response.status === 204) return null;

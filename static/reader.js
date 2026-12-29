@@ -1,11 +1,16 @@
 import { api, colors, icon, iconButton, progressBar, safe, toast } from './ui.js';
 import { appearanceControl } from './appearance.js';
+import { sectionSkeleton } from './skeletons.js';
 
 const pdfPreference = 'folio-pdf-mode';
 const viewPreference = 'folio-reading-preferences';
 
 function preference(key, fallback) {
   try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+}
+
+export function pdfViewPreference() {
+  return preference(pdfPreference, 'original') === 'text' ? 'text' : 'original';
 }
 
 function store(key, value) {
@@ -69,13 +74,24 @@ function markedText(text, index, marks) {
 
 export function openReader(root, data, markId, backView) {
   const doc = data.document;
+  const outline = doc.outline;
+  const sectionCount = doc.section_count;
+  const chunkBlocks = doc.chunk_blocks;
+  const blockStart = block => Math.floor(block / chunkBlocks) * chunkBlocks;
+  const sectionKey = (section, first) => section + '/' + first;
+  const sections = new Map();
+  if (data.start_section) {
+    const { index, block_start: first } = data.start_section;
+    sections.set(sectionKey(index, first), data.start_section);
+  }
+  const fetching = new Map();
+  const sectionRequests = new AbortController();
   let marks = data.marks;
   const isPdf = doc.kind === 'pdf';
   const target = marks.find(mark => mark.id === markId);
   let current = target?.start || doc.position || position(0);
   let index = current.section;
-  let mode = target?.kind === 'highlight' || target?.start.block || target?.start.offset
-    || doc.position?.block || doc.position?.offset ? 'text' : preference(pdfPreference, 'original');
+  let mode = target?.kind === 'highlight' || current.block || current.offset ? 'text' : pdfViewPreference();
   let panel = '';
   let selected = null;
   let bookmarkBusy = false;
@@ -129,16 +145,38 @@ export function openReader(root, data, markId, backView) {
   const location = shell.querySelector('.reader-location');
   let renderedProgress = -1;
 
+  function loadSection(number, first) {
+    const key = sectionKey(number, first);
+    if (fetching.has(key)) return fetching.get(key);
+    const url = base + '/sections/' + number + (first ? '?block=' + first : '');
+    const load = api(url, { signal: sectionRequests.signal }).then(section => {
+      sections.set(key, section);
+      if (sections.size > 6) {
+        const activeKey = sectionKey(index, blockStart(current.block));
+        const oldest = [...sections.keys()].find(entry => entry !== activeKey);
+        sections.delete(oldest);
+      }
+      return section;
+    }).finally(() => fetching.delete(key));
+    fetching.set(key, load);
+    return load;
+  }
+
+  function activeChunk() {
+    if (isPdf && mode === 'original') return null;
+    return sections.get(sectionKey(index, blockStart(current.block)));
+  }
+
   function updateStyle() {
     shell.style.setProperty('--read-size', fontSize + 'px');
   }
 
   function getAnchor() {
-    if (isPdf && mode === 'original') return current;
+    if (restoring || (isPdf && mode === 'original')) return current;
     const top = scroll.getBoundingClientRect().top + 16;
     const blocks = [...page.querySelectorAll('.reading-block')];
     const visible = blocks.find(block => block.getBoundingClientRect().bottom >= top);
-    if (!visible) return position(index, Math.max(0, blocks.length - 1));
+    if (!visible) return position(index, Number(blocks.at(-1)?.dataset.block ?? current.block));
     const bounds = visible.getBoundingClientRect();
     let offset = 0;
     if (bounds.top < top) {
@@ -151,7 +189,7 @@ export function openReader(root, data, markId, backView) {
   }
 
   function jumpTo(anchor) {
-    if (!anchor.block && !anchor.offset) {
+    if (!anchor.offset && anchor.block === blockStart(anchor.block)) {
       scroll.scrollTop = 0;
       return;
     }
@@ -165,7 +203,9 @@ export function openReader(root, data, markId, backView) {
     if (completed) return 100;
     const max = scroll.scrollHeight - scroll.clientHeight;
     const fraction = isPdf && mode === 'original' || max < 2 ? 0 : Math.min(1, scroll.scrollTop / max);
-    return Math.max(0, Math.min(99, Math.floor((index + fraction) * 100 / doc.sections.length)));
+    const chunk = activeChunk();
+    const within = chunk?.block_count ? (chunk.block_start + fraction * chunk.blocks.length) / chunk.block_count : fraction;
+    return Math.max(0, Math.min(99, Math.floor((index + within) * 100 / sectionCount)));
   }
 
   function matchingBookmark() {
@@ -179,14 +219,19 @@ export function openReader(root, data, markId, backView) {
       bar.innerHTML = progressBar(pct);
       renderedProgress = pct;
     }
-    location.textContent = label + ' ' + (index + 1) + ' of ' + doc.sections.length + ' · ' + pct + '%';
+    const chunk = activeChunk();
+    const part = chunk?.block_count > chunkBlocks
+      ? ' · Part ' + (chunk.block_start / chunkBlocks + 1) + ' of ' + Math.ceil(chunk.block_count / chunkBlocks) : '';
+    location.textContent = label + ' ' + (index + 1) + ' of ' + sectionCount + part + ' · ' + pct + '%';
     const hasBookmark = Boolean(matchingBookmark());
     bookmarkButton.setAttribute('aria-pressed', String(hasBookmark));
     bookmarkButton.setAttribute('aria-label', hasBookmark ? 'Remove bookmark' : 'Add bookmark');
     bookmarkButton.title = bookmarkButton.getAttribute('aria-label');
-    previousButton.disabled = index === 0;
-    const last = index === doc.sections.length - 1;
-    nextButton.disabled = last && completed;
+    bookmarkButton.disabled = restoring;
+    previousButton.disabled = restoring || (index === 0 && !chunk?.block_start);
+    const moreText = chunk && chunk.block_start + chunk.blocks.length < chunk.block_count;
+    const last = index === sectionCount - 1 && !moreText;
+    nextButton.disabled = restoring || (last && completed);
     nextButton.querySelector('span').textContent = last ? (completed ? 'Finished' : 'Finish') : 'Next';
   }
 
@@ -232,7 +277,9 @@ export function openReader(root, data, markId, backView) {
     index = anchor.section;
     current = anchor;
     scroll.scrollTop = 0;
-    const section = doc.sections[index];
+    const first = blockStart(anchor.block);
+    const key = sectionKey(index, first);
+    const section = sections.get(key);
     const usingOriginal = isPdf && mode === 'original';
     page.classList.toggle('pdf-original', usingOriginal);
     const views = isPdf ? '<div class="pdf-modes" role="group" aria-label="PDF view">'
@@ -255,15 +302,29 @@ export function openReader(root, data, markId, backView) {
         error.hidden = false;
       }, { once: true });
       image.src = '/api' + base + '/page/' + index;
+    } else if (!section) {
+      page.innerHTML = views + sectionSkeleton();
+      updateControls();
+      void loadSection(index, first).then(() => {
+        if (active && version === layoutVersion) renderPage(anchor, save);
+      }, error => {
+        if (!active || version !== layoutVersion) return;
+        page.innerHTML = views + '<p class="reader-note" role="alert">' + safe(error.message) + '</p>'
+          + '<button type="button" class="secondary section-retry" data-retry-section>Try again</button>';
+      });
+      return;
     } else {
+      sections.delete(key);
+      sections.set(key, section);
       const highlights = marks.filter(mark => mark.kind === 'highlight' && mark.start.section === index);
       const tags = { p: 'p', h: 'h2', quote: 'blockquote', code: 'pre', li: 'p' };
       page.innerHTML = views + '<div class="page-kicker">' + label + ' ' + (index + 1) + '</div>'
         + '<h1>' + safe(section.title) + '</h1>' + (section.blocks.length
           ? section.blocks.map((item, i) => {
             const tag = tags[item.kind] || 'p';
-            return '<' + tag + ' class="reading-block block-' + item.kind + '" data-block="' + i + '">'
-              + markedText(item.text, i, highlights) + '</' + tag + '>';
+            const block = section.block_start + i;
+            return '<' + tag + ' class="reading-block block-' + item.kind + '" data-block="' + block + '">'
+              + markedText(item.text, block, highlights) + '</' + tag + '>';
           }).join('')
           : '<p class="reader-note">This page has no selectable text. You can read it in Original view.</p>');
     }
@@ -295,9 +356,16 @@ export function openReader(root, data, markId, backView) {
     const titles = { contents: 'Contents', saved: 'Saved passages', settings: 'Reading settings' };
     let content;
     if (panel === 'contents') {
-      content = '<ol class="contents-list">' + doc.sections.map((section, i) =>
-        '<li><button type="button" data-section="' + i + '"' + (index === i ? ' aria-current="location"' : '')
-        + '><span>' + (i + 1) + '</span>' + safe(section.title) + '</button></li>').join('') + '</ol>';
+      const start = Math.max(0, Math.min(index - 12, sectionCount - 25));
+      const entries = Array.from({ length: Math.min(25, sectionCount - start) }, (_, offset) => {
+        const i = start + offset;
+        return '<li><button type="button" data-section="' + i + '"' + (index === i ? ' aria-current="location"' : '')
+          + '><span>' + (i + 1) + '</span>' + safe(outline[i] || label + ' ' + (i + 1)) + '</button></li>';
+      });
+      content = '<form class="reader-jump" data-section-jump><label for="section-number">Go to ' + label.toLowerCase()
+        + '</label><div><input id="section-number" name="section" type="number" min="1" max="' + sectionCount
+        + '" placeholder="' + (index + 1) + '" required><button type="submit" class="secondary">Go</button></div></form>'
+        + '<ol class="contents-list">' + entries.join('') + '</ol>';
     } else if (panel === 'settings') {
       content = '<div class="reading-preferences"><div><strong>Text size</strong><div class="size-controls">'
         + '<button class="secondary" type="button" aria-label="Smaller text" data-size="-1"' + (fontSize <= 16 ? ' disabled' : '') + '>A−</button>'
@@ -327,9 +395,18 @@ export function openReader(root, data, markId, backView) {
   }
 
   function step(direction) {
+    if (restoring || (direction > 0 && completed)) return;
+    const chunk = activeChunk();
+    if (chunk) {
+      const first = chunk.block_start + direction * chunkBlocks;
+      if (first >= 0 && first < chunk.block_count) {
+        navigateTo(position(index, first));
+        return;
+      }
+    }
     const next = index + direction;
-    if (next < 0 || direction > 0 && completed) return;
-    if (next >= doc.sections.length) {
+    if (next < 0) return;
+    if (next >= sectionCount) {
       completed = true;
       queuePosition(true);
       toast('Marked as finished.');
@@ -392,6 +469,14 @@ export function openReader(root, data, markId, backView) {
   selectionTools.addEventListener('pointerdown', event => {
     if (event.pointerType === 'mouse' && event.target.closest('button')) event.preventDefault();
   });
+  shell.addEventListener('submit', event => {
+    if (!event.target.matches('[data-section-jump]')) return;
+    event.preventDefault();
+    const number = event.target.elements.section.valueAsNumber;
+    if (!Number.isInteger(number) || number < 1 || number > sectionCount) return;
+    navigateTo(position(number - 1));
+    if (matchMedia('(max-width: 720px)').matches) showPanel('');
+  });
   shell.addEventListener('click', async event => {
     const button = event.target.closest('button');
     if (!button) return;
@@ -402,6 +487,8 @@ export function openReader(root, data, markId, backView) {
       if (next && matchMedia('(max-width: 720px)').matches) side.querySelector('button')?.focus();
     } else if ('step' in settings) {
       step(Number(settings.step));
+    } else if ('retrySection' in settings) {
+      renderPage(current);
     } else if ('section' in settings) {
       const anchor = position(Number(settings.section));
       navigateTo(anchor);
@@ -481,6 +568,7 @@ export function openReader(root, data, markId, backView) {
   window.addEventListener('pagehide', onExit);
   return async () => {
     active = false;
+    sectionRequests.abort();
     document.removeEventListener('selectionchange', observeSelection);
     document.removeEventListener('keydown', keyboard);
     window.removeEventListener('pagehide', onExit);

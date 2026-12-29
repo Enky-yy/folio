@@ -1,6 +1,6 @@
 import { api, emptyState, icon, iconButton, readerLink, safe, toast } from './ui.js';
 import { libraryContent, libraryLayout, nav } from './library.js';
-import { openReader } from './reader.js';
+import { openReader, pdfViewPreference } from './reader.js';
 import { accountContent, loginLayout, ownerContent } from './accounts.js';
 import { requestContent } from './book-requests.js';
 import { librarySkeleton, readerSkeleton } from './skeletons.js';
@@ -10,11 +10,11 @@ const importDialog = document.querySelector('#import-dialog');
 const confirmDialog = document.querySelector('#confirm-dialog');
 let library = { documents: [], marks: [] };
 let account = null;
+let signInOptions = {};
 let view = 'library';
 let stopReader = null;
 let renderId = 0;
 let importing = false;
-let importScope = 'personal';
 let importRequest = null;
 let requestStatus = 'all';
 let lookup = '';
@@ -37,30 +37,37 @@ async function route() {
     if (!account) {
       const session = await api('/session');
       if (id !== renderId) return;
+      signInOptions = session;
       if (!session.user) {
-        document.title = 'Sign in | Folio';
-        root.innerHTML = loginLayout(session.setup_required);
+        const signingUp = requested === 'sign-up' && session.signup_enabled;
+        document.title = (signingUp ? 'Sign up' : 'Sign in') + ' | Folio';
+        root.innerHTML = loginLayout(session, signingUp, requested === 'sign-in' && documentId === 'google-error');
         return;
       }
       account = session.user;
     }
     if (requested === 'read' && documentId) {
       root.innerHTML = readerSkeleton();
-      const detail = await api('/documents/' + encodeURIComponent(decodeURIComponent(documentId)));
+      const mark = markId ? decodeURIComponent(markId) : '';
+      const parameters = new URLSearchParams();
+      if (mark) parameters.set('mark', mark);
+      if (pdfViewPreference() === 'text') parameters.set('view', 'text');
+      const query = parameters.size ? '?' + parameters : '';
+      const detail = await api('/documents/' + encodeURIComponent(decodeURIComponent(documentId)) + '/reader' + query);
       if (id !== renderId) return;
       document.title = detail.document.title + ' | Folio';
-      stopReader = openReader(root, detail, markId && decodeURIComponent(markId), view);
+      stopReader = openReader(root, detail, mark, view);
       if (detail.document.expires_at) {
         expiryTimer = setTimeout(() => {
-          location.hash = '#personal';
-          toast('This personal document has expired.');
+          location.hash = '#library';
+          toast('This document has expired.');
         }, Math.max(0, detail.document.expires_at * 1000 - Date.now()));
       }
       window.scrollTo(0, 0);
       return;
     }
     const wantsOwner = requested === 'owner' && account.role === 'owner';
-    const allowedView = Object.hasOwn(nav, requested) && (requested !== 'personal' || account.role === 'owner');
+    const allowedView = Object.hasOwn(nav, requested);
     const nextView = allowedView || requested === 'account' || wantsOwner ? requested : 'library';
     root.innerHTML = libraryLayout(nextView, library, account);
     const loading = document.querySelector('#library-content');
@@ -109,17 +116,14 @@ function clearAccount() {
   if (confirmDialog.open) confirmDialog.close();
   if (stop) void stop();
   document.title = 'Sign in | Folio';
-  root.innerHTML = loginLayout(false);
+  root.innerHTML = loginLayout(signInOptions);
 }
 
 function drawImport(method = 'file', url = '') {
   const isUrl = method === 'url';
-  const shared = importScope === 'shared';
-  const label = shared ? 'Publish document' : 'Add document';
   const detail = importRequest ? 'Publish a book for “' + safe(importRequest.title) + '”.'
-    : shared ? 'Readers can open published documents in the shared library.'
-    : 'Your private copy expires after 12 hours. The file limit is 25 MiB.';
-  importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">' + label + '</h2>'
+    : 'Readers can open published documents in the shared library.';
+  importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">Publish document</h2>'
     + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + detail + '</p>'
     + '<div class="dialog-tabs" role="group" aria-label="Import method"><button type="button" data-import-method="url" aria-pressed="'
     + isUrl + '">' + icon('link', 17) + ' Web link</button><button type="button" data-import-method="file" aria-pressed="'
@@ -129,13 +133,13 @@ function drawImport(method = 'file', url = '') {
       : 'PDF, EPUB, Markdown, TXT or HTML<input name="file" type="file" accept=".pdf,.epub,.md,.markdown,.txt,.html,.htm,.xhtml" required>')
     + '</label><p class="form-error" role="alert" hidden></p><div class="dialog-actions">'
     + '<button type="button" class="secondary" data-close-import>Cancel</button>'
-    + '<button type="submit" class="primary">' + label + '</button></div></form></div>';
+    + '<button type="submit" class="primary">Publish document</button></div></form></div>';
 }
 
 function drawRepository(result, url) {
   const hasFiles = result.files.length > 0;
   const description = hasFiles ? safe(result.repository)
-    : 'No supported documents up to ' + (importScope === 'shared' ? '100' : '25') + ' MiB were found in ' + safe(result.repository) + '.';
+    : 'No supported documents up to 100 MiB were found in ' + safe(result.repository) + '.';
   importDialog.innerHTML = '<div class="dialog-body"><div class="dialog-head"><h2 id="import-title">Choose a GitHub file</h2>'
     + iconButton('close', 'Close', 'data-close-import') + '</div><p>' + description + '</p>'
     + '<form id="import-form" data-method="url">' + (hasFiles
@@ -145,17 +149,15 @@ function drawRepository(result, url) {
     + (result.truncated ? '<p class="form-hint">This list is partial. Paste a direct link to add a file you don’t see.</p>' : '')
     + '<p class="form-error" role="alert" hidden></p><div class="dialog-actions">'
     + '<button type="button" class="secondary" data-import-method="url" data-import-url="' + safe(url) + '">Back</button>'
-    + (hasFiles ? '<button type="submit" class="primary">' + (importScope === 'shared' ? 'Publish document' : 'Add document') + '</button>' : '')
+    + (hasFiles ? '<button type="submit" class="primary">Publish document</button>' : '')
     + '</div></form></div>';
   importDialog.querySelector('select, [data-import-url]')?.focus();
 }
 
 function showImport(scope, requestId, requestTitle) {
-  const shared = scope === 'shared';
-  const allowed = account?.role === 'owner' || (shared && account?.role === 'moderator');
-  if (importDialog.open || !allowed) return;
-  importScope = shared ? 'shared' : 'personal';
-  importRequest = shared && requestId ? { id: requestId, title: requestTitle } : null;
+  const allowed = account?.role === 'owner' || account?.role === 'moderator';
+  if (importDialog.open || !allowed || scope !== 'shared') return;
+  importRequest = requestId ? { id: requestId, title: requestTitle } : null;
   drawImport();
   importDialog.showModal();
   importDialog.querySelector('input').focus();
@@ -184,9 +186,9 @@ importDialog.addEventListener('submit', async event => {
   }
   const label = submit.textContent;
   controls.forEach(control => { control.disabled = true; });
-  submit.textContent = importScope === 'shared' ? 'Publishing document…' : 'Adding document…';
+  submit.textContent = 'Publishing document…';
   try {
-    const query = new URLSearchParams({ scope: importScope });
+    const query = new URLSearchParams({ scope: 'shared' });
     if (importRequest) query.set('book_request', importRequest.id);
     const result = await api('/import?' + query, { method: 'POST', body });
     if (Array.isArray(result.files)) {
@@ -195,7 +197,7 @@ importDialog.addEventListener('submit', async event => {
     }
     importDialog.close();
     toast(importRequest ? 'Book request fulfilled.' : result.existing ? 'This document is already in the library.'
-      : importScope === 'shared' ? 'Document published.' : 'Document added.');
+      : 'Document published.');
     location.hash = readerLink(result.id);
   } catch (problem) {
     error.textContent = problem.message;
@@ -307,7 +309,7 @@ document.addEventListener('click', async event => {
 
 document.addEventListener('submit', async event => {
   const form = event.target;
-  const endpoints = { 'signin-form': '/login', 'new-reader-form': '/owner/users', 'password-form': '/account/password',
+  const endpoints = { 'signin-form': '/login', 'signup-form': '/signup', 'new-reader-form': '/owner/users', 'password-form': '/account/password',
     'book-request-form': '/book-requests' };
   const reset = form.dataset.resetReader;
   const path = reset ? '/owner/users/' + encodeURIComponent(reset) : endpoints[form.id];
@@ -324,6 +326,9 @@ document.addEventListener('submit', async event => {
     if (path === '/login') {
       account = result.user;
       await route();
+    } else if (path === '/signup') {
+      account = result.user;
+      location.hash = '#library';
     } else if (path === '/account/password') {
       clearAccount();
       toast('Password updated. Sign in with your new password.');
