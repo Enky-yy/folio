@@ -1,16 +1,17 @@
 import { icon, safe } from './ui.js';
+import { appearanceControl } from './appearance.js';
 
 export function loginLayout(setupRequired) {
   const setup = '<p class="account-help">Run <code>python app.py --set-owner-password</code> on the server to create the owner account.</p>';
-  return '<main class="signin"><section class="signin-card" aria-labelledby="signin-title">'
-    + '<div class="brand"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</div>'
-    + '<h1 id="signin-title">Sign in to Folio</h1>'
-    + '<p>Open your Folio library.</p>'
+  return '<main class="signin"><div class="signin-frame"><div class="signin-art" aria-hidden="true"></div>'
+    + '<section class="signin-card" aria-labelledby="signin-title">'
+    + '<div class="signin-brand"><div class="brand"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</div>'
+    + appearanceControl() + '</div><h1 id="signin-title">Sign in</h1>'
     + (setupRequired ? setup : '<form id="signin-form" class="account-fields">'
       + '<label class="form-field">Username<input name="username" required autocomplete="username" maxlength="32" autocapitalize="none"></label>'
       + '<label class="form-field">Password<input name="password" type="password" required autocomplete="current-password" maxlength="128"></label>'
       + '<p class="form-error" role="alert" hidden></p><button type="submit" class="primary">Sign in</button></form>')
-    + '</section></main>';
+    + '</section></div></main>';
 }
 
 export function accountContent(user) {

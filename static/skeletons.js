@@ -16,7 +16,9 @@ export function librarySkeleton(view) {
     return status(view === 'requests' ? 'Loading book requests…' : 'Loading your library…', '<div class="skeleton-rows">'
       + ('<div class="skeleton-row">' + line('ske-mid') + line() + line('ske-short') + '</div>').repeat(3) + '</div>');
   }
-  return status('Loading documents…', '<div class="documents skeleton-documents">'
+  const hero = view === 'library' ? '<div class="featured feature-placeholder"><div class="featured-copy">'
+    + line('ske-short') + line('ske-title') + line('ske-mid') + '</div><div class="skeleton"></div></div>' : '';
+  return status('Loading documents…', hero + '<div class="documents skeleton-documents">'
     + ('<div class="skeleton-card"><div class="skeleton skeleton-cover"></div><div class="skeleton-card-copy">'
       + line('ske-mid') + line('ske-short') + '</div></div>').repeat(4) + '</div>');
 }

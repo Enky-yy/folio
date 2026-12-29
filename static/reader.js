@@ -1,4 +1,5 @@
 import { api, colors, icon, iconButton, progressBar, safe, toast } from './ui.js';
+import { appearanceControl } from './appearance.js';
 
 const pdfPreference = 'folio-pdf-mode';
 const viewPreference = 'folio-reading-preferences';
@@ -90,7 +91,6 @@ export function openReader(root, data, markId, backView) {
   const session = Date.now().toString(36) + Math.random().toString(36).slice(2);
   const initial = formatting();
   let fontSize = Number.isInteger(initial.fontSize) ? Math.max(16, Math.min(30, initial.fontSize)) : 21;
-  let theme = ['light', 'sepia', 'dark'].includes(initial.theme) ? initial.theme : 'light';
   const label = isPdf ? 'Page' : 'Section';
   const base = '/documents/' + encodeURIComponent(doc.id);
   const backLabel = backView === 'requests' ? 'Book requests' : 'Library';
@@ -130,7 +130,6 @@ export function openReader(root, data, markId, backView) {
   let renderedProgress = -1;
 
   function updateStyle() {
-    shell.dataset.theme = theme;
     shell.style.setProperty('--read-size', fontSize + 'px');
   }
 
@@ -303,11 +302,9 @@ export function openReader(root, data, markId, backView) {
       content = '<div class="reading-preferences"><div><strong>Text size</strong><div class="size-controls">'
         + '<button class="secondary" type="button" aria-label="Smaller text" data-size="-1"' + (fontSize <= 16 ? ' disabled' : '') + '>A−</button>'
         + '<output>' + fontSize + '</output><button class="secondary" type="button" aria-label="Larger text" data-size="1"'
-        + (fontSize >= 30 ? ' disabled' : '') + '>A+</button></div></div><div><strong>Theme</strong><div class="theme-controls">'
-        + ['light', 'sepia', 'dark'].map(value =>
-          '<button type="button" data-theme-choice="' + value + '" aria-pressed="' + (theme === value) + '">'
-          + value[0].toUpperCase() + value.slice(1) + '</button>').join('') + '</div></div>'
-        + (isPdf ? '<p>Text size and theme apply to Text view.</p>' : '') + '</div>';
+        + (fontSize >= 30 ? ' disabled' : '') + '>A+</button></div></div><div><strong>Appearance</strong>'
+        + appearanceControl() + '</div>'
+        + (isPdf ? '<p>Use Text view to apply the chosen appearance and text size to the document itself.</p>' : '') + '</div>';
     } else {
       content = marks.length ? '<div class="panel-marks">' + marks.map(mark =>
         '<div class="panel-mark"><button type="button" data-jump="' + mark.id + '"><span>'
@@ -420,11 +417,10 @@ export function openReader(root, data, markId, backView) {
       if (!mark) return;
       navigateTo(mark.start, mark.kind === 'highlight' || mark.start.block > 0 || mark.start.offset > 0);
       if (matchMedia('(max-width: 720px)').matches) showPanel('');
-    } else if ('size' in settings || 'themeChoice' in settings) {
+    } else if ('size' in settings) {
       const anchor = getAnchor();
-      if ('size' in settings) fontSize += Number(settings.size);
-      if ('themeChoice' in settings) theme = settings.themeChoice;
-      store(viewPreference, JSON.stringify({ theme, fontSize }));
+      fontSize += Number(settings.size);
+      store(viewPreference, JSON.stringify({ fontSize }));
       updateStyle();
       showPanel(panel);
       jumpTo(anchor);

@@ -1,5 +1,6 @@
 import { cover, emptyState, icon, iconButton, kinds, progressBar, readerLink, safe } from './ui.js';
 import { localDate } from './accounts.js';
+import { appearanceControl } from './appearance.js';
 
 export const nav = {
   library: ['Library', 'library'],
@@ -26,7 +27,6 @@ export function libraryLayout(view, library, user) {
     owner: 'Owner dashboard', account: 'My account', requests: moderator ? 'Book requests' : 'Request a book' };
   const title = titles[view] || nav[view][0];
   const descriptions = {
-    library: 'Pick up where you left off or find something new to read.',
     reading: 'Return to the documents you’ve started.',
     bookmarks: 'Jump back to a place you saved.',
     highlights: 'Revisit the passages you’ve marked.',
@@ -41,7 +41,8 @@ export function libraryLayout(view, library, user) {
   const canSearch = Object.hasOwn(nav, view) && view !== 'requests';
   const canAdd = sharedScope ? moderator : canSearch && isOwner;
   return '<div class="library-layout"><aside class="sidebar" aria-label="Library navigation">'
-    + '<a class="brand" href="#library"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</a>'
+    + '<div class="sidebar-head"><a class="brand" href="#library"><img src="/static/assets/folio.svg" alt="" width="39" height="39">Folio</a>'
+    + appearanceControl('mobile-appearance') + '</div>'
     + '<nav class="side-nav" aria-label="Library">' + Object.entries(nav).filter(([name]) => isOwner || name !== 'personal')
       .map(([name, [label, symbol]]) =>
       '<a href="#' + name + '"' + (name === view ? ' aria-current="page"' : '') + '>' + icon(symbol, 19)
@@ -50,33 +51,35 @@ export function libraryLayout(view, library, user) {
     + '<div class="shelf-note"><span class="shelf-icon">' + icon('book', 17) + '</span>'
     + '<div><strong>' + safe(user.username) + '</strong><span>'
     + (isOwner ? 'Owner' : moderator ? 'Moderator' : 'Reader') + '</span></div></div></aside>'
-    + '<div class="workspace"><header class="topbar"><span class="breadcrumb">Your bookshelf</span>'
+    + '<div class="workspace"><header class="topbar">'
     + '<label class="search"' + (canSearch ? '' : ' hidden') + '>' + icon('search', 17) + '<input type="search" placeholder="Search library…"'
     + ' aria-label="Search library" id="library-search"><kbd>/</kbd></label>'
     + (canAdd ? '<button type="button" class="primary top-add" data-import="' + (sharedScope ? 'shared' : 'personal') + '">'
       + icon('plus', 19) + ' <span>' + (sharedScope ? 'Publish document' : 'Add document') + '</span></button>' : '')
     + (user.role === 'reader' && canSearch ? '<a class="primary top-add" href="#requests">Request a book</a>' : '')
+    + appearanceControl('toolbar-appearance')
     + '<details class="account-menu"><summary aria-label="Account menu" title="' + safe(user.username) + '">'
     + safe(user.username[0].toUpperCase()) + '</summary><div class="account-links"><a href="#account">My account</a>'
     + (isOwner ? '<a href="#owner">Owner dashboard</a>' : '')
     + '<button type="button" data-sign-out>Sign out</button></div></details>'
     + '</header><main class="library-main" id="main">'
-    + '<div class="page-heading"><h1>' + title + '</h1><p>' + descriptions[view] + '</p></div>'
+    + '<div class="page-heading"><h1>' + title + '</h1>' + (descriptions[view] ? '<p>' + descriptions[view] + '</p>' : '') + '</div>'
     + '<div id="library-content"></div></main></div></div>';
 }
 
 function featured(doc) {
   const section = doc.kind === 'pdf' ? 'Page ' : 'Section ';
+  const resume = Boolean(doc.position && doc.progress < 100);
+  const action = resume ? 'Resume reading' : 'Open book';
   return '<section class="featured" aria-labelledby="continue-title"><div class="featured-copy">'
-    + '<div class="continue-label"><span>' + icon('clock', 17) + '</span> Continue reading</div>'
+    + '<div class="continue-label">' + icon(resume ? 'clock' : 'book', 17) + (resume ? 'Continue reading' : 'From your shelf') + '</div>'
     + '<h2 id="continue-title">' + safe(doc.title) + '</h2>'
     + (doc.author ? '<p class="featured-author">' + safe(doc.author) + '</p>' : '')
-    + '<div class="feature-progress"><div><span>' + section + (doc.position.section + 1) + ' of ' + doc.section_count + '</span>'
-    + '<strong>' + doc.progress + '%</strong></div>' + progressBar(doc.progress) + '</div>'
-    + '<a class="primary feature-action" href="' + readerLink(doc.id) + '">Resume reading ' + icon('arrow', 18) + '</a>'
+    + (resume ? '<div class="feature-progress"><div><span>' + section + (doc.position.section + 1) + ' of ' + doc.section_count + '</span>'
+      + '<strong>' + doc.progress + '%</strong></div>' + progressBar(doc.progress) + '</div>' : '')
+    + '<a class="primary feature-action" href="' + readerLink(doc.id) + '">' + action + ' ' + icon('arrow', 18) + '</a>'
     + '</div><div class="featured-art" aria-hidden="true">'
-    + '<div class="orbit orbit-outer"></div><div class="orbit orbit-inner"></div>'
-    + '<div class="spare-book"></div><div class="feature-book">' + cover(doc) + '</div>'
+    + '<div class="feature-book">' + cover(doc) + '</div>'
     + '</div></section>';
 }
 
@@ -139,7 +142,7 @@ export function libraryContent(view, library, query = '') {
       : emptyState('library', 'Your library is empty', 'Find a book you’d like the moderators to add.',
         '<a class="primary" href="#requests">Request a book</a>');
   }
-  const hero = !filter && view === 'library' && reading[0] ? featured(reading[0]) : '';
+  const hero = !filter && view === 'library' ? featured(reading[0] || listing[0]) : '';
   const name = filter ? 'Search results' : { library: 'All documents', shared: 'Shared documents',
     personal: 'My documents', reading: 'Currently reading' }[view];
   return hero + '<section class="shelf" aria-labelledby="shelf-heading"><div class="shelf-heading">'
